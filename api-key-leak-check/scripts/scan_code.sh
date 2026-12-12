@@ -692,13 +692,122 @@ PY
   [ "$GITLEAKS_STATE" = "failed" ] || GITLEAKS_STATE="yes"
 }
 
+FILE_SEEN="$WORK/files.keys"; : > "$FILE_SEEN"; SEEN_AT="$NL"
+
+# ---------- Expo app config extras ----------
+# Values under `extra` in app.json / app.config.* are bundled into the mobile
+# app. They are reported here, and the line is marked as seen, so the named
+# and generic rules do not report the same value again.
+is_expo_config() {
+  case "${1##*/}" in app.json|app.config.js|app.config.ts|app.config.mjs|app.config.cjs) return 0;; esac
+  return 1
+}
+# Placeholder words, as in the generic rule's value filter (YOUR_API_KEY_HERE…).
+is_placeholder_word() {
+  case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in
+    *example*|*placeholder*|*your*|*xxxx*|*changeme*|*dummy*|*sample*|*redacted*|*todo*|*replace*|*insert*|*enter*|*undefined*|*null*) return 0;;
+  esac
+  return 1
+}
+scan_expo_extra() {
+  local f="$1" sev note ln key val name
+  [ -f "$f" ] || return 0
+  is_expo_config "$f" || return 0
+  is_doc "$f" && return 0
+  f="${f#./}"
+  while IFS="$TAB" read -r ln key val; do
+    [ -n "$ln" ] || continue
+    case "$val" in
+      ""|'${'*|'$'*|*process.env*|*import.meta.env*|*Constants.expoConfig*|*extra.*) continue;;
+    esac
+    case "$key" in
+      *PUBLIC_KEY*|*publicKey*|*publishable*|*PUBLISHABLE*|*Publishable*|*clientId*|*CLIENT_ID*) continue;;
+    esac
+    is_placeholder "$val" && continue
+    is_placeholder_word "$val" && continue
+    name=""
+    if classify_hit "$val"; then name=" ($H_NAME)"
+    elif [[ $val =~ $TOKEN_RX ]]; then continue; fi   # a known key the existing checks rejected (public, expired, placeholder)
+    sev="HIGH"; note=" — expo app config extra values are bundled into the app; keep secrets on the server"
+    case "$key" in
+      *FIREBASE*|*Firebase*|*firebase*) sev="LOW"; note=" (Firebase web keys are public by design; restrict the key in Google Cloud)";;
+    esac
+    if path_is_test "$f"; then sev="LOW"; note=" (test/example path)"
+    elif ! is_env_file "$f" && is_ignored "$f"; then sev="LOW"; note=" ($IGNORED_NOTE)"; fi
+    printf 'expo\t%s\t%s\n' "$f" "$ln" >> "$FILE_SEEN"; SEEN_AT="$SEEN_AT$f:$ln$NL"
+    emit "$sev" "public-env-prefix" "$f:$ln" "$key$name$note"
+  done < <(awk '
+    # block_end(s, start, depth): index of the } that closes the object opened
+    # at start (or the carried depth), 0 if it continues on another line; sets
+    # BD to the depth left at the end of the line.
+    function block_end(s, start, d,   i, n, q, c) {
+      q = ""
+      for (i = start; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q != "") {
+          if (c == "\\") { i++; continue }
+          if (c == q) q = ""
+          continue
+        }
+        if (c == "\"" || c == "\047") { q = c; continue }
+        if (c == "{") d++
+        else if (c == "}") { d--; if (d == 0) { BD = 0; return i } }
+      }
+      BD = d
+      return 0
+    }
+    # pairs(seg): print every key: "value" pair whose key names a secret.
+    function pairs(seg,   low, pos, rest, abs, raw, k, tail, i, j, v) {
+      low = tolower(seg); pos = 1
+      while (pos <= length(seg)) {
+        rest = substr(low, pos)
+        if (!match(rest, /["\047]?[a-z0-9_.-]*(key|secret|token|password|passwd|private)[a-z0-9_.-]*["\047]?[[:space:]]*:[[:space:]]*["\047]/)) break
+        abs = pos + RSTART - 1
+        raw = substr(seg, abs, RLENGTH)
+        k = raw
+        sub(/^[[:space:]]*["\047]?/, "", k)
+        sub(/["\047]?[[:space:]]*:[[:space:]]*["\047]$/, "", k)
+        tail = substr(seg, abs + RLENGTH)
+        i = index(tail, "\""); j = index(tail, "\047")
+        v = ""
+        if (i > 0 && (j == 0 || i < j)) { v = substr(tail, 1, i - 1); pos = abs + RLENGTH + i }
+        else if (j > 0) { v = substr(tail, 1, j - 1); pos = abs + RLENGTH + j }
+        else pos = abs + RLENGTH
+        if (k != "" && v != "") print NR "\t" k "\t" v
+      }
+    }
+    {
+      line = $0
+      start = 0
+      if (in_extra == 0 && pending_extra == 0 && match(line, /(^|[^A-Za-z0-9_"\047])(extra|["\047]extra["\047])[[:space:]]*:/)) {
+        off = RSTART + RLENGTH
+        if (match(substr(line, off), /\{/)) { in_extra = 1; start = off + RSTART - 1; depth = 0 }
+        else pending_extra = 1
+      } else if (pending_extra == 1) {
+        if (match(line, /\{/)) { in_extra = 1; start = RSTART; depth = 0; pending_extra = 0 }
+        else if (line ~ /[^[:space:]]/) pending_extra = 0
+      }
+      if (in_extra == 1) {
+        if (start == 0) start = 1
+        e = block_end(line, start, depth)
+        if (e > 0) { pairs(substr(line, start, e - start)); in_extra = 0; depth = 0 }
+        else { pairs(substr(line, start)); depth = BD }
+      }
+    }
+  ' "$f")
+}
+
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  scan_expo_extra "$f"
+done < <(find . \( -name node_modules -o -name .git \) -prune -o -type f \( -name 'app.json' -o -name 'app.config.js' -o -name 'app.config.ts' -o -name 'app.config.mjs' -o -name 'app.config.cjs' \) -print 2>/dev/null)
+
 # ---------- 1. Secrets in current files ----------
 grade_file() { # file -> sets $sev and $note
   if is_ignored "$1"; then sev="LOW"; note=" ($IGNORED_NOTE)"
   elif path_is_test "$1"; then sev="MEDIUM"; note=" (test/example path; confirm it is fake)"
   else sev="HIGH"; note=""; fi
 }
-FILE_SEEN="$WORK/files.keys"; : > "$FILE_SEEN"; SEEN_AT="$NL"
 if hits=$(search "$SCAN_RX" .); then
   prime_hits "$hits"
   while IFS= read -r hit; do
@@ -707,6 +816,7 @@ if hits=$(search "$SCAN_RX" .); then
     classify_hit "${rest#*:}" || continue
     pk_sample_in_file "$file" "$line" && continue
     file="${file#./}"
+    case "$SEEN_AT" in *"$NL$file:$line$NL"*) continue;; esac
     printf '%s\t%s\t%s\n' "$H_NAME" "$file" "$line" >> "$FILE_SEEN"; SEEN_AT="$SEEN_AT$file:$line$NL"
     grade_file "$file"
     emit "$sev" "secret-in-file" "$file:$line" "$(describe "$H_NAME" "$H_KIND" "$H_VAL")$note"
@@ -851,68 +961,6 @@ if [ $IS_GIT -eq 1 ]; then
 fi
 
 # ---------- 3. Frontend exposure ----------
-# Expo app config extra values are bundled into the mobile app.
-is_expo_config() {
-  case "${1##*/}" in app.json|app.config.js|app.config.ts|app.config.mjs|app.config.cjs) return 0;; esac
-  return 1
-}
-scan_expo_extra() {
-  local f="$1" sev note
-  [ -f "$f" ] || return 0
-  is_expo_config "$f" || return 0
-  is_doc "$f" && return 0
-  while IFS="$(printf '\t')" read -r ln key val; do
-    [ -n "$ln" ] || continue
-    case "$val" in
-      ""|'${'*|'$'*|*process.env*|*import.meta.env*|*Constants.expoConfig*|*extra.*) continue;;
-    esac
-    case "$key" in
-      *PUBLIC_KEY*|*publicKey*|*publishable*|*PUBLISHABLE*|*Publishable*|*clientId*|*CLIENT_ID*) continue;;
-    esac
-    sev="HIGH"; note=" — expo app config extra values are bundled into the app; keep secrets on the server"
-    if path_is_test "$f"; then sev="LOW"; note=" (test/example path)"
-    elif ! is_env_file "$f" && is_ignored "$f"; then sev="LOW"; note=" ($IGNORED_NOTE)"; fi
-    emit "$sev" "public-env-prefix" "$f:$ln" "$key$note"
-  done < <(awk '
-    function countch(s,c,  t,n){ t=s; n=gsub(c,"",t); return n }
-    {
-      line=$0
-      if (in_extra==0 && line ~ /(^|[^A-Za-z0-9_"\047])(extra|["\047]extra["\047])[[:space:]]*:/) {
-        if (line ~ /\{/) { in_extra=1; depth=countch(line,"{")-countch(line,"}") }
-        else { pending_extra=1 }
-        next
-      }
-      if (pending_extra==1) {
-        if (line ~ /\{/) { in_extra=1; depth=countch(line,"{")-countch(line,"}"); pending_extra=0; next }
-        else if (line ~ /[^[:space:]]/) { pending_extra=0 }
-      }
-      if (in_extra==1) {
-        key=""; val=""
-        lowline=tolower(line)
-        if (match(lowline, /["\047]?[a-z0-9_.-]*(key|secret|token|password|passwd|private)[a-z0-9_.-]*["\047]?[[:space:]]*:[[:space:]]*["\047]/)) {
-          seg=substr(line, RSTART, RLENGTH)
-          k=seg; sub(/^[[:space:]]*["\047]?/, "", k); sub(/["\047]?[[:space:]]*:[[:space:]]*["\047]$/, "", k); key=k
-          rest=substr(line, RSTART+RLENGTH)
-          i=index(rest, "\""); j=index(rest, "\047")
-          if (i>0 && (j==0 || i<j)) { val=substr(rest,1,i-1) }
-          else if (j>0) { val=substr(rest,1,j-1) }
-          if (key != "" && val != "") {
-            lk=tolower(key)
-            if (lk ~ /(key|secret|token|password|passwd|private)/) print NR "\t" key "\t" val
-          }
-        }
-        depth += countch(line,"{")-countch(line,"}")
-        if (depth <= 0) { in_extra=0; depth=0 }
-      }
-    }
-  ' "$f")
-}
-
-while IFS= read -r f; do
-  [ -n "$f" ] || continue
-  scan_expo_extra "$f"
-done < <(find . \( -name node_modules -o -name .git \) -prune -o -type f \( -name 'app.json' -o -name 'app.config.js' -o -name 'app.config.ts' -o -name 'app.config.mjs' -o -name 'app.config.cjs' \) -print 2>/dev/null)
-
 # Secret-looking env vars with public prefixes (inlined into client JS at build time)
 PUB_RX='(^|[^A-Za-z0-9_])(NEXT_PUBLIC|VITE|REACT_APP|EXPO_PUBLIC|NUXT_PUBLIC|PUBLIC|GATSBY)_[A-Z0-9_]*(KEY|SECRET|TOKEN|ANTHROPIC|OPENAI|GEMINI|CLAUDE)[A-Z0-9_]*'
 if hits=$(search "$PUB_RX" .); then
@@ -1025,8 +1073,13 @@ while IFS= read -r df; do
   else dsev_copy="HIGH"; dsev_layer="MEDIUM"; dnote=""; fi
   if grep -qiE "$COPY_ALL_RX" "$df"; then
     dir=$(dirname "$df")
-    if [ ! -f "$dir/.dockerignore" ] || ! grep -qE '(\.env|\.dev\.vars)' "$dir/.dockerignore"; then
-      emit "$dsev_copy" "docker-copies-env" "$df" "copies the whole folder without .env/.dev.vars in .dockerignore — env files get baked into the image$dnote"
+    if [ ! -f "$dir/.dockerignore" ] || ! grep -qE '\.env' "$dir/.dockerignore"; then
+      emit "$dsev_copy" "docker-copies-env" "$df" "copies the whole folder without .env in .dockerignore — env files get baked into the image$dnote"
+    fi
+    # Only warn about .dev.vars when one is actually in the copied folder.
+    if [ -n "$(find "$dir" \( -name node_modules -o -name .git \) -prune -o -type f -name '.dev.vars*' -print -quit 2>/dev/null)" ] \
+       && { [ ! -f "$dir/.dockerignore" ] || ! grep -qE '\.dev\.vars' "$dir/.dockerignore"; }; then
+      emit "$dsev_copy" "docker-copies-env" "$df" "copies the whole folder without .dev.vars in .dockerignore — env files get baked into the image$dnote"
     fi
   fi
   grep -niE '^[[:space:]]*(ENV|ARG)[[:space:]]+[A-Za-z0-9_]*(KEY|SECRET|TOKEN|PASSWORD)[A-Za-z0-9_]*' "$df" 2>/dev/null | while IFS= read -r l; do

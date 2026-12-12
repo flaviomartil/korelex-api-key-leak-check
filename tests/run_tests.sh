@@ -701,6 +701,50 @@ expect public-env-prefix "app.config.js" HIGH
 if grep -q 'MY_SECRET_TOKEN' <<< "$OUTPUT"; then ok "$CASE: MY_SECRET_TOKEN flagged"; else bad "$CASE: MY_SECRET_TOKEN flagged" "$OUTPUT"; fi
 expect_not public-env-prefix "SERVICE_URL"
 
+# Review round: placeholders, public-by-design keys, single-line blocks, dedup, path prefix
+CASE="expo-review"; R=$(new_repo exporeview)
+K=$(openai_key); G=$(google_key)
+cat > "$R/app.json" <<JSON
+{
+  "expo": {
+    "extra": {
+      "OPENAI_API_KEY": "$K",
+      "firebaseApiKey": "$G",
+      "placeholderKey": "YOUR_API_KEY_HERE"
+    },
+    "plugins": ["expo-camera"]
+  }
+}
+JSON
+printf 'export default { expo: { extra: { singleLineToken: "%s" } } };\n' "$G" > "$R/app.config.js"
+printf '.env\n.dev.vars\n' > "$R/.gitignore"; commit "$R"
+scan "$R" --no-gitleaks
+expect public-env-prefix "app.json:4" HIGH
+expect public-env-prefix "firebaseApiKey" LOW
+expect_not public-env-prefix "placeholderKey"
+expect public-env-prefix "app.config.js:1" HIGH
+expect_has "singleLineToken"
+expect_lines "app.json:4" 1                                # Expo finding, not also the generic rule
+if grep -q '| \./' <<< "$OUTPUT"; then bad "$CASE: leading ./ in location" "$OUTPUT"; else ok "$CASE: no leading ./ in location"; fi
+if grep -q 'singleLineToken.*bundled into the app' <<< "$OUTPUT"; then ok "$CASE: single-line block notes app bundling"; else bad "$CASE: single-line block notes app bundling" "$OUTPUT"; fi
+
+# Review round: .dev.vars gets its own docker check; .env check is unchanged
+CASE="docker-dev-vars"; R=$(new_repo dockervars)
+printf 'FROM node:20\nCOPY . .\n' > "$R/Dockerfile"
+printf 'A=1\n' > "$R/.env"; printf 'B=2\n' > "$R/.dev.vars"
+printf '.dev.vars\n' > "$R/.dockerignore"
+printf '.env\n.dev.vars\n' > "$R/.gitignore"; commit "$R"
+scan "$R" --no-gitleaks
+if grep -qF 'without .env in .dockerignore' <<< "$OUTPUT"; then ok "$CASE: .env still checked"; else bad "$CASE: .env still checked" "$OUTPUT"; fi
+if grep -qF 'without .dev.vars in .dockerignore' <<< "$OUTPUT"; then bad "$CASE: .dev.vars already ignored" "$OUTPUT"; else ok "$CASE: .dev.vars already ignored"; fi
+printf '.env\n' > "$R/.dockerignore"; commit "$R" ignore-env
+scan "$R" --no-gitleaks
+if grep -qF 'without .dev.vars in .dockerignore' <<< "$OUTPUT"; then ok "$CASE: .dev.vars checked"; else bad "$CASE: .dev.vars checked" "$OUTPUT"; fi
+if grep -qF 'without .env in .dockerignore' <<< "$OUTPUT"; then bad "$CASE: .env warning despite .dockerignore" "$OUTPUT"; else ok "$CASE: .env warning despite .dockerignore"; fi
+rm -f "$R/.dev.vars"; printf 'nothing\n' > "$R/.dockerignore"; commit "$R" no-dev-vars
+scan "$R" --no-gitleaks
+if grep -qF 'without .dev.vars in .dockerignore' <<< "$OUTPUT"; then bad "$CASE: .dev.vars warning without a .dev.vars file" "$OUTPUT"; else ok "$CASE: no .dev.vars warning without a .dev.vars file"; fi
+
 # --- 9. Clean repo and non-git folder ---
 CASE="clean"; R=$(new_repo clean); printf '.env\n' > "$R/.gitignore"; echo 'print("hi")' > "$R/main.py"; commit "$R"
 scan "$R" --no-gitleaks; expect_rc 0
