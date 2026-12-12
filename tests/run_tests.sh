@@ -777,6 +777,33 @@ expect_not public-env-prefix "snakeKey"
 expect_not public-env-prefix "camelKey"
 expect_lines "app.config.js:1" 1                                # Expo finding, not also the public-prefix check
 
+# Review round 3: a Supabase anon JWT (a known format the secret checks reject
+# as public) is LOW under a public-by-design name, backtick values are scanned,
+# pwd/credential names count, and PUBLICKEY in any case is not a secret name.
+CASE="expo-review-3"; R=$(new_repo exporeview3)
+K=$(openai_key); P=$(plain_key)
+A=$(jwt '{"iss":"supabase","ref":"exampleref12345678","role":"anon","exp":4102444800}')
+cat > "$R/app.json" <<JSON
+{
+  "expo": {
+    "extra": {
+      "SUPABASE_ANON_KEY": "$A",
+      "dbCredential": "$P",
+      "PUBLICKEY": "$P"
+    }
+  }
+}
+JSON
+printf 'export default { expo: { extra: { backtickToken: `%s` } } };\n' "$K" > "$R/app.config.js"
+printf '.env\n.dev.vars\n' > "$R/.gitignore"; commit "$R"
+scan "$R" --no-gitleaks
+expect public-env-prefix "app.json:4" LOW
+expect_lines "app.json:4" 1
+expect public-env-prefix "dbCredential" HIGH
+expect_not public-env-prefix "PUBLICKEY"
+expect public-env-prefix "app.config.js:1" HIGH
+expect_lines "app.config.js:1" 1
+
 # --- 22. Terraform state files committed to git ---
 # State is plain JSON with resolved secrets, so it is flagged by name alone,
 # like a committed .env file: tracked now, or present only in history.

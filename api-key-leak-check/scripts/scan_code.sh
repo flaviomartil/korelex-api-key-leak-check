@@ -727,7 +727,7 @@ expo_value_plausible() {
   return 0
 }
 scan_expo_extra() {
-  local f="$1" sev note ln key val name
+  local f="$1" sev note ln key val name kl rejected
   [ -f "$f" ] || return 0
   is_expo_config "$f" || return 0
   is_doc "$f" && return 0
@@ -737,26 +737,27 @@ scan_expo_extra() {
     case "$val" in
       ""|'${'*|'$'*|*process.env*|*import.meta.env*|*Constants.expoConfig*|*extra.*) continue;;
     esac
-    case "$key" in
-      *PUBLIC_KEY*|*publicKey*|*publishable*|*PUBLISHABLE*|*Publishable*|*clientId*|*CLIENT_ID*) continue;;
+    kl=$(printf '%s' "$key" | tr 'A-Z' 'a-z')
+    case "$kl" in
+      *publickey*|*public_key*|*pubkey*|*pub_key*|*publishable*|*clientid*|*client_id*) continue;;
     esac
     is_placeholder "$val" && continue
     is_placeholder_word "$val" && continue
-    name=""
+    name=""; rejected=0
     if classify_hit "$val"; then name=" ($H_NAME)"
-    elif [[ $val =~ $TOKEN_RX ]]; then continue   # a known key the existing checks rejected (public, expired, placeholder)
+    elif [[ $val =~ $TOKEN_RX ]]; then rejected=1   # a known key format the secret checks rejected (e.g. a Supabase anon JWT): reported below only as LOW when the name is public by design
     elif ! expo_value_plausible "$val"; then continue; fi
     sev="HIGH"; note=" — expo app config extra values are bundled into the app; keep secrets on the server"
     # Public by design, as in the public-env-prefix check below, but matched
     # case-insensitively for camelCase extra keys. A private/secret/personal/
     # admin/service key of such a service is still a secret and stays HIGH.
-    local kl; kl=$(printf '%s' "$key" | tr 'A-Z' 'a-z')
     case "$kl" in
       *private*|*secret*|*personal*|*admin*|*management*|*serviceaccount*|*service_account*|*servicerole*|*service_role*) ;;
       *firebase*) sev="LOW"; note=" (Firebase web keys are public by design; restrict the key in Google Cloud)";;
       *anonkey*|*anon_key*|*supabase*anon*) sev="LOW"; note=" (Supabase anon keys are public by design; safe only if Row Level Security is on for every table)";;
       *sitekey*|*site_key*|*posthog*|*mapbox*|*maps*|*searchonly*|*search_only*|*searchkey*|*search_key*) sev="LOW"; note=" (meant to be public; check it is the public variant of the key)";;
     esac
+    [ "$rejected" -eq 1 ] && [ "$sev" != "LOW" ] && continue
     if path_is_test "$f"; then sev="LOW"; note=" (test/example path)"
     elif ! is_env_file "$f" && is_ignored "$f"; then sev="LOW"; note=" ($IGNORED_NOTE)"; fi
     printf 'expo\t%s\t%s\n' "$f" "$ln" >> "$FILE_SEEN"; SEEN_AT="$SEEN_AT$f:$ln$NL"; EXPO_AT="$EXPO_AT$f:$ln$NL"
@@ -774,7 +775,7 @@ scan_expo_extra() {
           if (c == q) q = ""
           continue
         }
-        if (c == "\"" || c == "\047") { q = c; continue }
+        if (c == "\"" || c == "\047" || c == "\140") { q = c; continue }
         if (c == "{") d++
         else if (c == "}") { d--; if (d == 0) { BD = 0; return i } }
       }
@@ -782,21 +783,22 @@ scan_expo_extra() {
       return 0
     }
     # pairs(seg): print every key: "value" pair whose key names a secret.
-    function pairs(seg,   low, pos, rest, abs, raw, k, tail, i, j, v) {
+    function pairs(seg,   low, pos, rest, abs, raw, k, tail, i, j, b, v) {
       low = tolower(seg); pos = 1
       while (pos <= length(seg)) {
         rest = substr(low, pos)
-        if (!match(rest, /["\047]?[a-z0-9_.-]*(key|secret|token|password|passwd|private)[a-z0-9_.-]*["\047]?[[:space:]]*:[[:space:]]*["\047]/)) break
+        if (!match(rest, /["\047\140]?[a-z0-9_.-]*(key|secret|token|password|passwd|passphrase|credential|pwd|private)[a-z0-9_.-]*["\047\140]?[[:space:]]*:[[:space:]]*["\047\140]/)) break
         abs = pos + RSTART - 1
         raw = substr(seg, abs, RLENGTH)
         k = raw
-        sub(/^[[:space:]]*["\047]?/, "", k)
-        sub(/["\047]?[[:space:]]*:[[:space:]]*["\047]$/, "", k)
+        sub(/^[[:space:]]*["\047\140]?/, "", k)
+        sub(/["\047\140]?[[:space:]]*:[[:space:]]*["\047\140]$/, "", k)
         tail = substr(seg, abs + RLENGTH)
-        i = index(tail, "\""); j = index(tail, "\047")
+        i = index(tail, "\""); j = index(tail, "\047"); b = index(tail, "\140")
         v = ""
-        if (i > 0 && (j == 0 || i < j)) { v = substr(tail, 1, i - 1); pos = abs + RLENGTH + i }
-        else if (j > 0) { v = substr(tail, 1, j - 1); pos = abs + RLENGTH + j }
+        if (i > 0 && (j == 0 || i < j) && (b == 0 || i < b)) { v = substr(tail, 1, i - 1); pos = abs + RLENGTH + i }
+        else if (j > 0 && (b == 0 || j < b)) { v = substr(tail, 1, j - 1); pos = abs + RLENGTH + j }
+        else if (b > 0) { v = substr(tail, 1, b - 1); pos = abs + RLENGTH + b }
         else pos = abs + RLENGTH
         if (k != "" && v != "") print NR "\t" k "\t" v
       }
