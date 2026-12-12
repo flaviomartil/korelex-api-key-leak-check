@@ -1113,6 +1113,7 @@ function unquote(s,    a, b) {
 function is_template(s) { return (index(s, "{{") > 0 || index(s, "{%") > 0 || index(s, "<%") > 0 || index(s, "${") > 0 || index(s, "$(") > 0) }
 function is_block_scalar(s,    t, i, c) {
   t = trim(strip_comment(s))
+  while (substr(t, 1, 1) == "&" || substr(t, 1, 1) == "!") sub(/^[^ \t]+[ \t]*/, "", t)
   if (t == "") return 0
   c = substr(t, 1, 1); if (c != "|" && c != ">") return 0
   if (length(t) > 3) return 0
@@ -1131,8 +1132,14 @@ function parse_map(s,    i, c, n) {
 function value_is_real(v,    t, u, inner, i, c, depth, sq, dq, start, entry, is_map, is_flow) {
   t = trim(strip_comment(v))
   if (t == "") return 0
+  # Anchors and tags (&name, !!map) are not the value; an alias (*name) is a
+  # reference we cannot resolve, so it is not reported as a secret.
+  while (substr(t, 1, 1) == "&" || substr(t, 1, 1) == "!") sub(/^[^ \t]+[ \t]*/, "", t)
+  if (substr(t, 1, 1) == "*") return 0
   u = trim(unquote(t))
-  if (u == "" || u == "{}" || u == "{ }" || u == "{  }" || u == "[]" || u == "null" || u == "Null" || u == "NULL" || u == "~") return 0
+  # A bare bracket is the start or end of a multi-line flow collection, whose
+  # entries are judged on their own lines; it is never a value itself.
+  if (u == "" || u == "{}" || u == "{ }" || u == "{  }" || u == "[]" || u == "{" || u == "[" || u == "}" || u == "]" || u == "null" || u == "Null" || u == "NULL" || u == "~") return 0
   if (u ~ /^\$[A-Za-z_][A-Za-z0-9_]*$/ || u ~ /^%[A-Za-z_][A-Za-z0-9_]*%$/) return 0
   if (substr(u, 1, 1) == "<" && substr(u, length(u), 1) == ">") return 0
   is_flow = (substr(u, 1, 1) == "{" && substr(u, length(u), 1) == "}" && substr(u, 1, 2) != "{{" && substr(u, 1, 2) != "{%") || (substr(u, 1, 1) == "[" && substr(u, length(u), 1) == "]")
@@ -1194,7 +1201,7 @@ function handle_flow_map(s,    t, inner, i, c, depth, sq, dq, start) {
   }
   flow_entry_top(substr(inner, start))
 }
-function flush_doc() { if (is_secret && has_real) print kind_line; is_secret = 0; kind_seen = 0; kind_line = 0; has_real = 0; in_data = 0; data_indent = -1; in_scalar = 0; scalar_indent = -1 }
+function flush_doc() { if (is_secret && has_real) print kind_line; is_secret = 0; kind_seen = 0; kind_line = 0; kind_ind = -1; has_real = 0; in_data = 0; data_indent = -1; in_scalar = 0; scalar_indent = -1 }
 function handle(line,    ind, content, eff, eff_ind, was_dash, i, v, k) {
   ind = indent_of(line)
   if (ind >= length(line)) return
@@ -1232,11 +1239,15 @@ function handle(line,    ind, content, eff, eff_ind, was_dash, i, v, k) {
       if (kind_seen) flush_doc()
       kind_seen = 1
       v = unquote(trim(strip_comment(PK_VAL)))
-      if (v == "Secret") { is_secret = 1; kind_line = NR }
+      if (v == "Secret") { is_secret = 1; kind_line = NR; kind_ind = eff_ind }
     }
     return
   }
   if (k == "data" || k == "stringData") {
+    # data: is a top-level field of the Secret document (or list item): not a
+    # nested key such as metadata.annotations.data.
+    if (is_secret) { if (kind_ind >= 0 && eff_ind != kind_ind) return }
+    else if (eff_ind != 0) return
     in_data = 1; data_indent = eff_ind
     v = PK_VAL
     if (is_block_scalar(v)) { in_scalar = 1; scalar_indent = eff_ind }

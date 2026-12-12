@@ -739,6 +739,23 @@ printf 'apiVersion: v1\nkind: Secret\nstringData:\n  password: $DB_PASSWORD\n' >
 scan "$R" --no-gitleaks
 expect_not secret-in-k8s ""
 
+CASE="k8s-secret-empty-flow-and-anchors"; R=$(new_repo k8semptyflow); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\ndata: {\n}\n' > "$R/cfg/multiline-flow.yaml"
+printf 'apiVersion: v1\nkind: Secret\ndata:\n  {\n  }\n' > "$R/cfg/multiline-flow2.yaml"
+printf 'apiVersion: v1\nkind: Secret\ndata: {\n  password: {{ .Values.password }}\n}\n' > "$R/cfg/multiline-template.yaml"
+printf 'apiVersion: v1\nkind: Secret\ndata: &empty\n' > "$R/cfg/anchor.yaml"
+printf 'apiVersion: v1\nkind: Secret\ndata: *shared\n' > "$R/cfg/alias.yaml"
+printf 'apiVersion: v1\nkind: Secret\ndata: !!map {}\n' > "$R/cfg/tag.yaml"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  annotations:\n    data: not-a-secret\n' > "$R/cfg/nested.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-multiline-flow-real"; R=$(new_repo k8sflowreal); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\ndata: {\n  password: cGFzc3dvcmQ=\n}\n' > "$R/cfg/multiline.yaml"
+printf 'apiVersion: v1\nkind: Secret\ndata:\n  password: &pw cGFzc3dvcmQ=\n' > "$R/cfg/anchor-real.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/multiline.yaml:2" HIGH; expect secret-in-k8s "cfg/anchor-real.yaml:2" HIGH; expect_count secret-in-k8s 2
+
 # --- 22. Terraform state files committed to git ---
 # State is plain JSON with resolved secrets, so it is flagged by name alone,
 # like a committed .env file: tracked now, or present only in history.
