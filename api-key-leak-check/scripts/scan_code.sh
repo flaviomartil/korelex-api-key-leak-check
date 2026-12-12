@@ -692,7 +692,7 @@ PY
   [ "$GITLEAKS_STATE" = "failed" ] || GITLEAKS_STATE="yes"
 }
 
-FILE_SEEN="$WORK/files.keys"; : > "$FILE_SEEN"; SEEN_AT="$NL"
+FILE_SEEN="$WORK/files.keys"; : > "$FILE_SEEN"; SEEN_AT="$NL"; EXPO_AT="$NL"
 
 # ---------- Expo app config extras ----------
 # Values under `extra` in app.json / app.config.* are bundled into the mobile
@@ -705,9 +705,26 @@ is_expo_config() {
 # Placeholder words, as in the generic rule's value filter (YOUR_API_KEY_HERE…).
 is_placeholder_word() {
   case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in
-    *example*|*placeholder*|*your*|*xxxx*|*changeme*|*dummy*|*sample*|*redacted*|*todo*|*replace*|*insert*|*enter*|*undefined*|*null*) return 0;;
+    *example*|*placeholder*|*your*|*xxxx*|*changeme*|*dummy*|*sample*|*redacted*|*test*|*fake*|*todo*|*replace*|*insert*|*enter*|*secret*|*password*|*token*|*undefined*|*null*) return 0;;
   esac
   return 1
+}
+# An unclassified extra value still has to look like a value, as in the generic
+# rule: a random key mixes letters and digits and is not a word-like identifier,
+# a dotted reference or a path. (A classified key passed through classify_hit
+# is not put through this, and no length or entropy bar is applied here: a
+# short secret under an explicit extra key, e.g. "abc123", is still reported.)
+expo_value_plausible() {
+  local v="$1" snake_rx='^[a-z]+([_-][a-z0-9]+)+$' camel_rx='^[a-z]+([A-Z][a-z]+)+[0-9]*$' ref_rx='^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$' envname_rx='^[A-Z0-9_]+$'
+  case "$v" in *[0-9]*) ;; *) return 1;; esac
+  case "$v" in *[A-Za-z]*) ;; *) return 1;; esac
+  case "$v" in */*.*) return 1;; esac
+  is_identifier "$v" && return 1
+  [[ $v =~ $camel_rx ]] && return 1
+  [[ $v =~ $snake_rx ]] && return 1
+  [[ $v =~ $ref_rx ]] && return 1
+  if [[ $v =~ $envname_rx ]] && case "$v" in *_*) true;; *) false;; esac; then return 1; fi
+  return 0
 }
 scan_expo_extra() {
   local f="$1" sev note ln key val name
@@ -727,14 +744,22 @@ scan_expo_extra() {
     is_placeholder_word "$val" && continue
     name=""
     if classify_hit "$val"; then name=" ($H_NAME)"
-    elif [[ $val =~ $TOKEN_RX ]]; then continue; fi   # a known key the existing checks rejected (public, expired, placeholder)
+    elif [[ $val =~ $TOKEN_RX ]]; then continue   # a known key the existing checks rejected (public, expired, placeholder)
+    elif ! expo_value_plausible "$val"; then continue; fi
     sev="HIGH"; note=" — expo app config extra values are bundled into the app; keep secrets on the server"
-    case "$key" in
-      *FIREBASE*|*Firebase*|*firebase*) sev="LOW"; note=" (Firebase web keys are public by design; restrict the key in Google Cloud)";;
+    # Public by design, as in the public-env-prefix check below, but matched
+    # case-insensitively for camelCase extra keys. A private/secret/personal/
+    # admin/service key of such a service is still a secret and stays HIGH.
+    local kl; kl=$(printf '%s' "$key" | tr 'A-Z' 'a-z')
+    case "$kl" in
+      *private*|*secret*|*personal*|*admin*|*management*|*serviceaccount*|*service_account*|*servicerole*|*service_role*) ;;
+      *firebase*) sev="LOW"; note=" (Firebase web keys are public by design; restrict the key in Google Cloud)";;
+      *anonkey*|*anon_key*|*supabase*anon*) sev="LOW"; note=" (Supabase anon keys are public by design; safe only if Row Level Security is on for every table)";;
+      *sitekey*|*site_key*|*posthog*|*mapbox*|*maps*|*searchonly*|*search_only*|*searchkey*|*search_key*) sev="LOW"; note=" (meant to be public; check it is the public variant of the key)";;
     esac
     if path_is_test "$f"; then sev="LOW"; note=" (test/example path)"
     elif ! is_env_file "$f" && is_ignored "$f"; then sev="LOW"; note=" ($IGNORED_NOTE)"; fi
-    printf 'expo\t%s\t%s\n' "$f" "$ln" >> "$FILE_SEEN"; SEEN_AT="$SEEN_AT$f:$ln$NL"
+    printf 'expo\t%s\t%s\n' "$f" "$ln" >> "$FILE_SEEN"; SEEN_AT="$SEEN_AT$f:$ln$NL"; EXPO_AT="$EXPO_AT$f:$ln$NL"
     emit "$sev" "public-env-prefix" "$f:$ln" "$key$name$note"
   done < <(awk '
     # block_end(s, start, depth): index of the } that closes the object opened
@@ -986,6 +1011,7 @@ if hits=$(search "$PUB_RX" .); then
     [ -z "$hit" ] && continue
     file="${hit%%:*}"; rest="${hit#*:}"; line="${rest%%:*}"; var="${rest#*:}"; var="${var#[!A-Z]}"
     is_doc "$file" && continue; file="${file#./}"
+    case "$EXPO_AT" in *"$NL$file:$line$NL"*) continue;; esac   # already reported as an Expo extra value
     # The bare PUBLIC_ prefix (SvelteKit, Astro) only reaches a browser from
     # frontend code. PUBLIC_KEY* is a public key, which is meant to be public,
     # and backend languages use PUBLIC_ for ordinary constants.
@@ -1094,7 +1120,7 @@ while IFS= read -r df; do
       emit "$dsev_copy" "docker-copies-env" "$df" "copies the whole folder without .env in .dockerignore — env files get baked into the image$dnote"
     fi
     # Only warn about .dev.vars when one is actually in the copied folder.
-    if [ -n "$(find "$dir" \( -name node_modules -o -name .git \) -prune -o -type f -name '.dev.vars*' -print -quit 2>/dev/null)" ] \
+    if [ -n "$(find "$dir" \( -name node_modules -o -name .git \) -prune -o -type f -name '.dev.vars*' -print 2>/dev/null | head -n 1)" ] \
        && { [ ! -f "$dir/.dockerignore" ] || ! grep -qE '\.dev\.vars' "$dir/.dockerignore"; }; then
       emit "$dsev_copy" "docker-copies-env" "$df" "copies the whole folder without .dev.vars in .dockerignore — env files get baked into the image$dnote"
     fi

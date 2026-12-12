@@ -748,6 +748,35 @@ if grep -qF 'without .env in .dockerignore' <<< "$OUTPUT"; then bad "$CASE: .env
 rm -f "$R/.dev.vars"; printf 'nothing\n' > "$R/.dockerignore"; commit "$R" no-dev-vars
 scan "$R" --no-gitleaks
 if grep -qF 'without .dev.vars in .dockerignore' <<< "$OUTPUT"; then bad "$CASE: .dev.vars warning without a .dev.vars file" "$OUTPUT"; else ok "$CASE: no .dev.vars warning without a .dev.vars file"; fi
+# Review round 2: private keys of public services stay HIGH, other public-by-design
+# keys are LOW, and non-secret values (test keys, word-like strings) are not reported.
+CASE="expo-review-2"; R=$(new_repo exporeview2)
+K=$(openai_key); G=$(google_key); T="sk_""test_$(rand 24)"
+cat > "$R/app.json" <<JSON
+{
+  "expo": {
+    "extra": {
+      "FIREBASE_PRIVATE_KEY": "$K",
+      "SUPABASE_ANON_KEY": "$G",
+      "posthogKey": "$G",
+      "skTestKey": "$T",
+      "snakeKey": "my_value_1234abcd",
+      "camelKey": "correctHorseBatteryStaple123"
+    }
+  }
+}
+JSON
+printf 'export default { expo: { extra: { EXPO_PUBLIC_OPENAI_API_KEY: "%s" } } };\n' "$K" > "$R/app.config.js"
+printf '.env\n.dev.vars\n' > "$R/.gitignore"; commit "$R"
+scan "$R" --no-gitleaks
+expect public-env-prefix "FIREBASE_PRIVATE_KEY" HIGH
+expect public-env-prefix "SUPABASE_ANON_KEY" LOW
+expect public-env-prefix "posthogKey" LOW
+expect_not public-env-prefix "skTestKey"
+expect_not public-env-prefix "snakeKey"
+expect_not public-env-prefix "camelKey"
+expect_lines "app.config.js:1" 1                                # Expo finding, not also the public-prefix check
+
 # --- 22. Terraform state files committed to git ---
 # State is plain JSON with resolved secrets, so it is flagged by name alone,
 # like a committed .env file: tracked now, or present only in history.
