@@ -756,6 +756,36 @@ printf 'apiVersion: v1\nkind: Secret\ndata:\n  password: &pw cGFzc3dvcmQ=\n' > "
 scan "$R" --no-gitleaks
 expect secret-in-k8s "cfg/multiline.yaml:2" HIGH; expect secret-in-k8s "cfg/anchor-real.yaml:2" HIGH; expect_count secret-in-k8s 2
 
+CASE="k8s-secret-list-items"; R=$(new_repo k8slist); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n  data:\n    password: cGFzc3dvcmQ=\n- apiVersion: v1\n  kind: ConfigMap\n  data:\n    config: value\n' > "$R/cfg/list.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/list.yaml:5" HIGH; expect_count secret-in-k8s 1
+
+CASE="k8s-secret-list-empty-then-real"; R=$(new_repo k8slistempty); mkdir -p "$R/cfg"
+printf 'kind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n  data:\n- apiVersion: v1\n  kind: ConfigMap\n  data:\n    config: value\n- apiVersion: v1\n  kind: Secret\n  stringData:\n    password: hunter2\n' > "$R/cfg/list.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/list.yaml:11" HIGH; expect_count secret-in-k8s 1
+
+CASE="k8s-secret-placeholders"; R=$(new_repo k8splaceholders); mkdir -p "$R/cfg"
+printf 'kind: Secret\nstringData:\n  password: changeme\n' > "$R/cfg/changeme.yaml"
+printf 'kind: Secret\nstringData:\n  password: your-password-here\n' > "$R/cfg/yourhere.yaml"
+printf 'kind: Secret\nstringData:\n  password: "********"\n' > "$R/cfg/stars.yaml"
+printf 'kind: Secret\nstringData:\n  password: .Values.password\n' > "$R/cfg/dotted.yaml"
+printf 'kind: Secret\nstringData:\n  password: values.password\n' > "$R/cfg/dotted2.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-weak-real"; R=$(new_repo k8sweakreal); mkdir -p "$R/cfg"
+printf 'kind: Secret\nstringData:\n  password: password123\n' > "$R/cfg/weak.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/weak.yaml:1" HIGH; expect_count secret-in-k8s 1
+
+CASE="k8s-secret-anchored-kind"; R=$(new_repo k8sanchorkind); mkdir -p "$R/cfg"
+printf 'kind: &k Secret\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/cfg/anchor.yaml"
+printf 'kind: !!str Secret\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/cfg/tagged.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/anchor.yaml:1" HIGH; expect secret-in-k8s "cfg/tagged.yaml:1" HIGH; expect_count secret-in-k8s 2
+
 # --- 22. Terraform state files committed to git ---
 # State is plain JSON with resolved secrets, so it is flagged by name alone,
 # like a committed .env file: tracked now, or present only in history.

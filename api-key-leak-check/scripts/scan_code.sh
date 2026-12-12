@@ -1084,7 +1084,8 @@ else fail "key-sprawl" "search failed"; fi
 # documentation), and each YAML document is judged on its own: a document is
 # reported only when its kind value is exactly "Secret" (so SecretStore and
 # similar kinds do not match) and it holds a real, non-empty, non-template
-# data/stringData value. Helm/go-template values such as
+# data/stringData value. Items of a kind: List are judged per item. Helm/
+# go-template values such as
 # {{ .Values.apiKey | b64enc }}, empty blocks (data:, data: {}) and values in
 # other documents sharing the file (e.g. a ConfigMap) are not findings.
 # HIGH in source, LOW in test or gitignored paths, like the other checks.
@@ -1110,6 +1111,13 @@ function unquote(s,    a, b) {
   if (length(s) >= 2) { a = substr(s, 1, 1); b = substr(s, length(s), 1); if ((a == "\"" && b == "\"") || (a == "\047" && b == "\047")) return substr(s, 2, length(s) - 2) }
   return s
 }
+function plain_value(s,    t) {
+  t = trim(strip_comment(s))
+  while (substr(t, 1, 1) == "&" || substr(t, 1, 1) == "!") sub(/^[^ \t]+[ \t]*/, "", t)
+  t = trim(unquote(t))
+  while (substr(t, 1, 1) == "&" || substr(t, 1, 1) == "!") sub(/^[^ \t]+[ \t]*/, "", t)
+  return trim(unquote(t))
+}
 function is_template(s) { return (index(s, "{{") > 0 || index(s, "{%") > 0 || index(s, "<%") > 0 || index(s, "${") > 0 || index(s, "$(") > 0) }
 function is_block_scalar(s,    t, i, c) {
   t = trim(strip_comment(s))
@@ -1129,7 +1137,7 @@ function parse_map(s,    i, c, n) {
     if (c == ":" && (i == n || substr(s, i + 1, 1) == " " || substr(s, i + 1, 1) == "\t")) { PK_KEY = substr(s, 1, i - 1); PK_VAL = substr(s, i + 1); PK_OK = 1; return }
   }
 }
-function value_is_real(v,    t, u, inner, i, c, depth, sq, dq, start, entry, is_map, is_flow) {
+function value_is_real(v,    t, u, low, inner, i, c, depth, sq, dq, start, entry, is_map, is_flow) {
   t = trim(strip_comment(v))
   if (t == "") return 0
   # Anchors and tags (&name, !!map) are not the value; an alias (*name) is a
@@ -1142,6 +1150,15 @@ function value_is_real(v,    t, u, inner, i, c, depth, sq, dq, start, entry, is_
   if (u == "" || u == "{}" || u == "{ }" || u == "{  }" || u == "[]" || u == "{" || u == "[" || u == "}" || u == "]" || u == "null" || u == "Null" || u == "NULL" || u == "~") return 0
   if (u ~ /^\$[A-Za-z_][A-Za-z0-9_]*$/ || u ~ /^%[A-Za-z_][A-Za-z0-9_]*%$/) return 0
   if (substr(u, 1, 1) == "<" && substr(u, length(u), 1) == ">") return 0
+  low = tolower(u)
+  # Obvious placeholders, repeated-character fillers and dotted references
+  # (.Values.x, env.X) are not values either.
+  if (low ~ /(^|[-_])(changeme|change[-_]me|placeholder|example|sample|dummy|fake|redacted|replace[-_]me|test)([-_]|$)/) return 0
+  if (low ~ /^(insert|enter|replace)[-_]/) return 0
+  if ((low ~ /^your[-_]/) && (low ~ /[-_]here$/)) return 0
+  if (low ~ /^x+$/ || low ~ /^\*+$/ || low ~ /^\.+$/ ) return 0
+  if (u ~ /^\.[A-Za-z_]/) return 0
+  if (low ~ /^(values|value|env|settings|config|secrets?)\./) return 0
   is_flow = (substr(u, 1, 1) == "{" && substr(u, length(u), 1) == "}" && substr(u, 1, 2) != "{{" && substr(u, 1, 2) != "{%") || (substr(u, 1, 1) == "[" && substr(u, length(u), 1) == "]")
   if (!is_flow && is_template(t)) return 0
   if (is_flow) {
@@ -1175,19 +1192,20 @@ function flow_entry_top(entry,    k, v, vk) {
   if (!PK_OK) return
   k = unquote(trim(PK_KEY)); v = PK_VAL
   if (k == "kind") {
-    if (kind_seen) flush_doc()
+    if (kind_seen && !flow_data_seen) flush_doc()
     kind_seen = 1
-    vk = unquote(trim(strip_comment(v)))
-    if (vk == "Secret") { is_secret = 1; kind_line = NR }
+    vk = plain_value(v)
+    if (vk == "Secret") { is_secret = 1; kind_line = NR } else is_secret = 0
     return
   }
-  if ((k == "data" || k == "stringData") && value_is_real(v)) has_real = 1
+  if ((k == "data" || k == "stringData") && value_is_real(v)) { has_real = 1; flow_data_seen = 1 }
 }
 function handle_flow_map(s,    t, inner, i, c, depth, sq, dq, start) {
   t = trim(strip_comment(s))
   if (length(t) < 2 || substr(t, 1, 1) != "{" || substr(t, length(t), 1) != "}") return
   inner = substr(t, 2, length(t) - 2)
   if (trim(inner) == "") return
+  flow_data_seen = 0
   depth = 0; sq = 0; dq = 0; start = 1
   for (i = 1; i <= length(inner); i++) {
     c = substr(inner, i, 1)
@@ -1201,7 +1219,7 @@ function handle_flow_map(s,    t, inner, i, c, depth, sq, dq, start) {
   }
   flow_entry_top(substr(inner, start))
 }
-function flush_doc() { if (is_secret && has_real) print kind_line; is_secret = 0; kind_seen = 0; kind_line = 0; kind_ind = -1; has_real = 0; in_data = 0; data_indent = -1; in_scalar = 0; scalar_indent = -1 }
+function flush_doc() { if (is_secret && has_real) print kind_line; is_secret = 0; kind_seen = 0; kind_line = 0; kind_ind = -1; has_real = 0; in_data = 0; data_indent = -1; in_scalar = 0; scalar_indent = -1; item_ind = -1; item_dash_ind = -1; item_kind_seen = 0; flow_data_seen = 0 }
 function handle(line,    ind, content, eff, eff_ind, was_dash, i, v, k) {
   ind = indent_of(line)
   if (ind >= length(line)) return
@@ -1230,15 +1248,31 @@ function handle(line,    ind, content, eff, eff_ind, was_dash, i, v, k) {
     }
     in_data = 0
   }
-  if ((eff_ind == 0 || was_dash) && substr(trim(strip_comment(eff)), 1, 1) == "{") { handle_flow_map(eff); return }
+  # Track the current list item: sibling keys align with item_ind, so a kind:
+  # or data: after a "- apiVersion:" line still belonging to that item (as in
+  # a kind: List manifest) is top-level for the item. A dash at the same
+  # indent as the previous item starts a new item and closes the old one.
+  if (was_dash) {
+    if (item_dash_ind == ind && (item_kind_seen || has_real)) flush_doc()
+    else if (item_dash_ind != ind) item_kind_seen = 0
+    item_ind = eff_ind; item_dash_ind = ind
+  } else if (eff_ind == 0) { item_ind = -1; item_dash_ind = -1; item_kind_seen = 0 }
+  if ((eff_ind == 0 || was_dash || eff_ind == item_ind) && substr(trim(strip_comment(eff)), 1, 1) == "{") { handle_flow_map(eff); return }
   parse_map(eff)
   if (!PK_OK) return
   k = unquote(trim(PK_KEY))
   if (k == "kind") {
     if (eff_ind == 0 || was_dash) {
       if (kind_seen) flush_doc()
-      kind_seen = 1
-      v = unquote(trim(strip_comment(PK_VAL)))
+      kind_seen = 1; is_secret = 0; item_kind_seen = (was_dash ? 1 : 0)
+      v = plain_value(PK_VAL)
+      if (v == "Secret") { is_secret = 1; kind_line = NR; kind_ind = eff_ind }
+    } else if (eff_ind == item_ind) {
+      # Sibling kind: in the current list item. The dash that started the
+      # item already closed the previous item, so keep any data: seen
+      # earlier in this item (data: before kind:).
+      kind_seen = 1; is_secret = 0; item_kind_seen = 1
+      v = plain_value(PK_VAL)
       if (v == "Secret") { is_secret = 1; kind_line = NR; kind_ind = eff_ind }
     }
     return
@@ -1247,7 +1281,7 @@ function handle(line,    ind, content, eff, eff_ind, was_dash, i, v, k) {
     # data: is a top-level field of the Secret document (or list item): not a
     # nested key such as metadata.annotations.data.
     if (is_secret) { if (kind_ind >= 0 && eff_ind != kind_ind) return }
-    else if (eff_ind != 0) return
+    else if (eff_ind != 0 && eff_ind != item_ind) return
     in_data = 1; data_indent = eff_ind
     v = PK_VAL
     if (is_block_scalar(v)) { in_scalar = 1; scalar_indent = eff_ind }
@@ -1271,7 +1305,7 @@ BEGIN { flush_doc() }
 END { flush_doc() }
 ' "$1"
 }
-K8S_SECRETS_RX='["'\'']?kind["'\'']?[[:space:]]*:[[:space:]]*["'\'']?Secret["'\'']?([^A-Za-z0-9_-]|$)'
+K8S_SECRETS_RX='["'\'']?kind["'\'']?[[:space:]]*:[[:space:]]*([&!][^[:space:]]+[[:space:]]+)?["'\'']?Secret["'\'']?([^A-Za-z0-9_-]|$)'
 if hits=$(search "$K8S_SECRETS_RX" .); then
   prime_hits "$hits"
   k8s_files=$(printf '%s\n' "$hits" | cut -d: -f1 | sed 's#^\./##' | sort -u)
