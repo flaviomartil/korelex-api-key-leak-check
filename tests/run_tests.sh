@@ -652,6 +652,60 @@ printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: test-secret\ntype: Opaq
 scan "$R" --no-gitleaks
 expect secret-in-k8s "tests/test-secret.yaml:2" LOW
 
+CASE="k8s-secret-helm-template"; R=$(new_repo k8shelm); mkdir -p "$R/templates"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\ntype: Opaque\nstringData:\n  api-key: {{ .Values.apiKey | b64enc }}\n' > "$R/templates/secret.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-markdown-doc"; R=$(new_repo k8sdoc); mkdir -p "$R/docs"
+printf '# Example\n\n```yaml\napiVersion: v1\nkind: Secret\nmetadata:\n  name: example\ndata: {}\n  password: cGFzc3dvcmQ=\n```\n' > "$R/docs/guide.md"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-empty-values"; R=$(new_repo k8sempty); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: flow\ntype: Opaque\ndata: {}\nstringData:\n' > "$R/cfg/flow-empty.yaml"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: quoted\ntype: Opaque\ndata:\n  password: ""\n' > "$R/cfg/quoted-empty.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-configmap-plus-empty"; R=$(new_repo k8smixedneg); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  config: value\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: empty\ntype: Opaque\ndata:\n' > "$R/cfg/mixed.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-configmap-plus-real"; R=$(new_repo k8smixedpos); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  config: value\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: real\ntype: Opaque\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/cfg/mixed.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/mixed.yaml:9" HIGH; expect_count secret-in-k8s 1
+
+CASE="k8s-secret-gitignored"; R=$(new_repo k8signored); mkdir -p "$R/ignored" "$R/src"
+printf 'ignored/\n' > "$R/.gitignore"; echo 'print(1)' > "$R/src/main.py"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: local\ntype: Opaque\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/ignored/secret.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "ignored/secret.yaml:2" LOW
+
+CASE="k8s-secret-store-kinds"; R=$(new_repo k8sstore); mkdir -p "$R/cfg"
+printf 'apiVersion: external-secrets.io/v1beta1\nkind: SecretStore\nmetadata:\n  name: store\ndata:\n  token: cGFzc3dvcmQ=\n' > "$R/cfg/store.yaml"
+printf 'apiVersion: external-secrets.io/v1beta1\nkind: ClusterSecretStore\nmetadata:\n  name: cluster\ndata:\n  token: cGFzc3dvcmQ=\n' > "$R/cfg/cluster-store.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-non-yaml"; R=$(new_repo k8stxt); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: notes\ntype: Opaque\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/cfg/notes.txt"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-yml-and-flow"; R=$(new_repo k8symlflow); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: yml\ntype: Opaque\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/cfg/secret.yml"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: flow\ntype: Opaque\nstringData: {password: cGFzc3dvcmQ=}\n' > "$R/cfg/flow.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/secret.yml:2" HIGH; expect secret-in-k8s "cfg/flow.yaml:2" HIGH; expect_count secret-in-k8s 2
+
+CASE="k8s-secret-two-documents"; R=$(new_repo k8stwo); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: one\ndata:\n  password: cGFzc3dvcmQ=\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: two\nstringData:\n  password: hunter2\n' > "$R/cfg/two.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/two.yaml:2" HIGH; expect secret-in-k8s "cfg/two.yaml:9" HIGH; expect_count secret-in-k8s 2
+
 # --- 9. Clean repo and non-git folder ---
 CASE="clean"; R=$(new_repo clean); printf '.env\n' > "$R/.gitignore"; echo 'print("hi")' > "$R/main.py"; commit "$R"
 scan "$R" --no-gitleaks; expect_rc 0

@@ -1063,33 +1063,162 @@ else fail "key-sprawl" "search failed"; fi
 
 # ---------- 8. Kubernetes Secret manifests ----------
 # A kind: Secret manifest stores values base64-encoded under data: or stringData,
-# so key patterns can't see them. Flag committed Secret manifests with non-empty
-# data: or stringData: (HIGH in source, LOW in test paths).
-K8S_SECRETS_RX='kind:[[:space:]]+Secret'
+# so key patterns cannot see them. Only .yaml/.yml files are considered (never
+# documentation), and each YAML document is judged on its own: a document is
+# reported only when its kind value is exactly "Secret" (so SecretStore and
+# similar kinds do not match) and it holds a real, non-empty, non-template
+# data/stringData value. Helm/go-template values such as
+# {{ .Values.apiKey | b64enc }}, empty blocks (data:, data: {}) and values in
+# other documents sharing the file (e.g. a ConfigMap) are not findings.
+# HIGH in source, LOW in test or gitignored paths, like the other checks.
+# k8s_secret_kind_lines FILE prints the kind: line number of every qualifying
+# Secret document in FILE, one per line. Portable awk (POSIX, mawk-safe): no
+# intervals, no lookarounds; CRLF is stripped so Windows files parse too.
+k8s_secret_kind_lines() {
+  LC_ALL=C awk '
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function strip_cr(s) { if (length(s) > 0 && substr(s, length(s), 1) == "\r") s = substr(s, 1, length(s) - 1); return s }
+function indent_of(s,    i, c) { for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); if (c != " " && c != "\t") return i - 1 } return length(s) }
+function strip_comment(s,    i, c, sq, dq) {
+  sq = 0; dq = 0
+  for (i = 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (c == "\047" && !dq) sq = !sq
+    else if (c == "\"" && !sq) dq = !dq
+    else if (c == "#" && !sq && !dq && i > 1 && (substr(s, i - 1, 1) == " " || substr(s, i - 1, 1) == "\t")) return substr(s, 1, i - 1)
+  }
+  return s
+}
+function unquote(s,    a, b) {
+  if (length(s) >= 2) { a = substr(s, 1, 1); b = substr(s, length(s), 1); if ((a == "\"" && b == "\"") || (a == "\047" && b == "\047")) return substr(s, 2, length(s) - 2) }
+  return s
+}
+function is_template(s) { return (index(s, "{{") > 0 || index(s, "{%") > 0 || index(s, "<%") > 0 || index(s, "${") > 0 || index(s, "$(") > 0) }
+function is_block_scalar(s,    t, i, c) {
+  t = trim(strip_comment(s))
+  if (t == "") return 0
+  c = substr(t, 1, 1); if (c != "|" && c != ">") return 0
+  if (length(t) > 3) return 0
+  for (i = 2; i <= length(t); i++) { c = substr(t, i, 1); if (c != "+" && c != "-" && (c < "0" || c > "9")) return 0 }
+  return 1
+}
+function parse_map(s,    i, c, n) {
+  PK_OK = 0; PK_KEY = ""; PK_VAL = ""
+  n = length(s)
+  for (i = 1; i <= n; i++) {
+    c = substr(s, i, 1)
+    if (c == "#" && i > 1 && (substr(s, i - 1, 1) == " " || substr(s, i - 1, 1) == "\t")) return
+    if (c == ":" && (i == n || substr(s, i + 1, 1) == " " || substr(s, i + 1, 1) == "\t")) { PK_KEY = substr(s, 1, i - 1); PK_VAL = substr(s, i + 1); PK_OK = 1; return }
+  }
+}
+function value_is_real(v,    t, u, inner) {
+  t = trim(strip_comment(v))
+  if (t == "" || is_template(t)) return 0
+  u = trim(unquote(t))
+  if (u == "" || u == "{}" || u == "{ }" || u == "{  }" || u == "[]" || u == "null" || u == "Null" || u == "NULL" || u == "~") return 0
+  if (substr(u, 1, 1) == "<" && substr(u, length(u), 1) == ">") return 0
+  if (substr(u, 1, 1) == "{" && substr(u, length(u), 1) == "}") {
+    inner = trim(substr(u, 2, length(u) - 2))
+    if (inner == "" || is_template(inner)) return 0
+    parse_map(inner)
+    if (PK_OK) return value_is_real(PK_VAL)
+    return 1
+  }
+  if (substr(u, 1, 1) == "[" && substr(u, length(u), 1) == "]") {
+    inner = trim(substr(u, 2, length(u) - 2))
+    if (inner == "" || is_template(inner)) return 0
+    return 1
+  }
+  return 1
+}
+function flush_doc() { if (is_secret && has_real) print kind_line; is_secret = 0; kind_seen = 0; kind_line = 0; has_real = 0; in_data = 0; data_indent = -1; in_scalar = 0; scalar_indent = -1 }
+function handle(line,    ind, content, eff, eff_ind, was_dash, i, v, k) {
+  ind = indent_of(line)
+  if (ind >= length(line)) return
+  if (in_scalar) {
+    if (ind > scalar_indent) { if (value_is_real(substr(line, ind + 1))) has_real = 1; return }
+    in_scalar = 0
+  }
+  content = substr(line, ind + 1)
+  if (substr(content, 1, 1) == "#") return
+  if (substr(content, 1, 2) == "{{" || substr(content, 1, 2) == "{%") return
+  eff = content; eff_ind = ind; was_dash = 0
+  if (substr(eff, 1, 1) == "-" && (length(eff) == 1 || substr(eff, 2, 1) == " " || substr(eff, 2, 1) == "\t")) {
+    was_dash = 1; i = 2; while (i <= length(eff) && (substr(eff, i, 1) == " " || substr(eff, i, 1) == "\t")) i++
+    eff_ind = ind + i - 1; eff = substr(eff, i)
+    if (eff == "") return
+  }
+  if (in_data) {
+    if (eff_ind > data_indent) {
+      parse_map(eff)
+      if (PK_OK) {
+        v = PK_VAL
+        if (is_block_scalar(v)) { in_scalar = 1; scalar_indent = eff_ind }
+        else if (value_is_real(v)) has_real = 1
+      } else if (value_is_real(eff)) has_real = 1
+      return
+    }
+    in_data = 0
+  }
+  parse_map(eff)
+  if (!PK_OK) return
+  k = unquote(trim(PK_KEY))
+  if (k == "kind") {
+    if (eff_ind == 0 || was_dash) {
+      if (kind_seen) flush_doc()
+      kind_seen = 1
+      v = unquote(trim(strip_comment(PK_VAL)))
+      if (v == "Secret") { is_secret = 1; kind_line = NR }
+    }
+    return
+  }
+  if (k == "data" || k == "stringData") {
+    in_data = 1; data_indent = eff_ind
+    v = PK_VAL
+    if (is_block_scalar(v)) { in_scalar = 1; scalar_indent = eff_ind }
+    else if (value_is_real(v)) has_real = 1
+    return
+  }
+}
+BEGIN { flush_doc() }
+{
+  line = strip_cr($0)
+  sep = substr(line, 1, 3)
+  if ((sep == "---" || sep == "...") && (length(line) == 3 || substr(line, 4, 1) == " " || substr(line, 4, 1) == "\t")) {
+    flush_doc()
+    rest = trim(substr(line, 4))
+    if (rest != "") handle(rest)
+    next
+  }
+  handle(line)
+}
+END { flush_doc() }
+' "$1"
+}
+K8S_SECRETS_RX='kind:[[:space:]]*["'\'']?Secret["'\'']?[[:space:]]*(#.*)?$'
 if hits=$(search "$K8S_SECRETS_RX" .); then
   prime_hits "$hits"
-  while IFS= read -r hit; do
-    [ -z "$hit" ] && continue
-    file="${hit%%:*}"; rest="${hit#*:}"; line="${rest%%:*}"
+  k8s_files=$(printf '%s\n' "$hits" | cut -d: -f1 | sed 's#^\./##' | sort -u)
+  while IFS= read -r file; do
     [ -n "$file" ] || continue
     file="${file#./}"
-    # Check if the file has non-empty data: or stringData:
-    has_k8s_data=false
-    if grep -qE '^(data|stringData):[[:space:]]+[^[:space:]#]' "$file" 2>/dev/null; then
-      has_k8s_data=true
-    elif grep -qE '^(data|stringData):$' "$file" 2>/dev/null && \
-         grep -qE '^[[:space:]]{2,}[^[:space:]]' "$file" 2>/dev/null; then
-      has_k8s_data=true
+    # Only YAML manifests; documentation (.md/.txt/...) is never a manifest.
+    k8s_lower=$(printf '%s' "$file" | tr 'A-Z' 'a-z')
+    case "$k8s_lower" in *.yaml|*.yml) ;; *) continue;; esac
+    is_doc "$file" && continue
+    [ -f "$file" ] || continue
+    if ! k8s_lines=$(k8s_secret_kind_lines "$file" 2>/dev/null); then
+      fail "secret-in-k8s" "could not parse $file as YAML documents"; continue
     fi
-    if [ "$has_k8s_data" = true ]; then
-      if path_is_test "$file"; then
-        sev="LOW"
-      else
-        sev="HIGH"
-      fi
-      emit "$sev" "secret-in-k8s" "$file:$line" "Kubernetes Secret manifest with non-empty data: or stringData:"
-    fi
-  done <<< "$hits"
+    [ -n "$k8s_lines" ] || continue
+    if is_ignored "$file"; then sev="LOW"; note=" ($IGNORED_NOTE)"
+    elif path_is_test "$file"; then sev="LOW"; note=" (test/example path; confirm it is fake)"
+    else sev="HIGH"; note=""; fi
+    while IFS= read -r k8s_line; do
+      [ -n "$k8s_line" ] || continue
+      emit "$sev" "secret-in-k8s" "$file:$k8s_line" "Kubernetes Secret manifest with non-empty data: or stringData:$note"
+    done <<< "$k8s_lines"
+  done <<< "$k8s_files"
 else fail "secret-in-k8s" "search failed"; fi
 
 # ---------- Output ----------
