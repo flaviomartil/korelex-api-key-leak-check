@@ -401,7 +401,7 @@ classify_hit() {
   H_NAME="$C_NAME"; H_VAL="$v"
 }
 
-# Keys with no fixed prefix (Mistral, Cohere, Azure, Deepgram, passwords…):
+# Keys with no fixed prefix (Mistral, Cohere, Azure, Deepgram, Twitch, passwords…):
 # a secret-like name, then an assignment, then a long value. gen_filter keeps a
 # value only if it looks random (letters and digits, Shannon entropy >= 3.5, or 3.0 for hex)
 # and is not a placeholder, a reference (process.env.X, settings.KEY) or an
@@ -410,7 +410,7 @@ GEN_RX="(^|[^A-Za-z0-9])[A-Za-z0-9_.-]*([Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]|[T
 gen_filter() { # files: file:line:match | hist: commit<TAB>file<TAB>match  ->  file<TAB>where<TAB>strong<TAB>label<TAB>name<TAB>value
   LC_ALL=C awk -v mode="$1" '
     BEGIN {
-      np = split("mistral=Mistral;cohere=Cohere;deepgram=Deepgram;assemblyai=AssemblyAI;assembly_ai=AssemblyAI;azure=Azure;wandb=Weights & Biases;twilio=Twilio;datadog=Datadog;dd_api=Datadog;dd_app=Datadog;cloudflare=Cloudflare;algolia=Algolia;postmark=Postmark;mailjet=Mailjet;pinecone=Pinecone;voyage=Voyage AI;jina=Jina AI;serpapi=SerpApi;serper=Serper;openweather=OpenWeather;heroku=Heroku;okta=Okta;auth0=Auth0;mixpanel=Mixpanel;amplitude=Amplitude;launchdarkly=LaunchDarkly;rollbar=Rollbar;bugsnag=Bugsnag;honeycomb=Honeycomb;upstash=Upstash;qdrant=Qdrant;weaviate=Weaviate;deepinfra=DeepInfra;deepseek=DeepSeek;ai21=AI21;elevenlabs=ElevenLabs;gemini=Gemini;openai=OpenAI;anthropic=Anthropic;claude=Anthropic;groq=Groq;replicate=Replicate;huggingface=Hugging Face;hf_token=Hugging Face;together=Together AI;fireworks=Fireworks AI;perplexity=Perplexity;openrouter=OpenRouter;langsmith=LangSmith;langchain=LangSmith;supabase=Supabase;firebase=Firebase;stripe=Stripe;paypal=PayPal;braintree=Braintree;sendgrid=SendGrid;mailgun=Mailgun;slack=Slack;discord=Discord;telegram=Telegram;github=GitHub;gitlab=GitLab;vercel=Vercel;netlify=Netlify;sentry=Sentry;newrelic=New Relic;new_relic=New Relic;aws=AWS;digitalocean=DigitalOcean;notion=Notion;airtable=Airtable;shopify=Shopify;resend=Resend;brevo=Brevo;clerk=Clerk;pusher=Pusher;mapbox=Mapbox;tavily=Tavily;firecrawl=Firecrawl;stability=Stability AI;cerebras=Cerebras;nvidia=NVIDIA", P, ";")
+      np = split("mistral=Mistral;cohere=Cohere;deepgram=Deepgram;assemblyai=AssemblyAI;assembly_ai=AssemblyAI;azure=Azure;wandb=Weights & Biases;twilio=Twilio;datadog=Datadog;dd_api=Datadog;dd_app=Datadog;cloudflare=Cloudflare;algolia=Algolia;postmark=Postmark;mailjet=Mailjet;pinecone=Pinecone;voyage=Voyage AI;jina=Jina AI;serpapi=SerpApi;serper=Serper;openweather=OpenWeather;heroku=Heroku;okta=Okta;auth0=Auth0;mixpanel=Mixpanel;amplitude=Amplitude;launchdarkly=LaunchDarkly;rollbar=Rollbar;bugsnag=Bugsnag;honeycomb=Honeycomb;upstash=Upstash;qdrant=Qdrant;weaviate=Weaviate;deepinfra=DeepInfra;deepseek=DeepSeek;ai21=AI21;elevenlabs=ElevenLabs;gemini=Gemini;openai=OpenAI;anthropic=Anthropic;claude=Anthropic;groq=Groq;replicate=Replicate;huggingface=Hugging Face;hf_token=Hugging Face;together=Together AI;fireworks=Fireworks AI;perplexity=Perplexity;openrouter=OpenRouter;langsmith=LangSmith;langchain=LangSmith;supabase=Supabase;firebase=Firebase;stripe=Stripe;paypal=PayPal;braintree=Braintree;sendgrid=SendGrid;mailgun=Mailgun;slack=Slack;discord=Discord;telegram=Telegram;github=GitHub;gitlab=GitLab;vercel=Vercel;netlify=Netlify;sentry=Sentry;newrelic=New Relic;new_relic=New Relic;aws=AWS;digitalocean=DigitalOcean;notion=Notion;airtable=Airtable;shopify=Shopify;resend=Resend;brevo=Brevo;clerk=Clerk;pusher=Pusher;mapbox=Mapbox;tavily=Tavily;firecrawl=Firecrawl;stability=Stability AI;cerebras=Cerebras;nvidia=NVIDIA;twitch=Twitch", P, ";")
       for (i = 1; i <= np; i++) { k = index(P[i], "="); pw[i] = substr(P[i], 1, k - 1); pn[i] = substr(P[i], k + 1) }
       Q = "[\"\047`]"
     }
@@ -838,6 +838,23 @@ if [ $IS_GIT -eq 1 ]; then
     git ls-files --error-unmatch -- "$f" >/dev/null 2>&1 && continue
     emit "HIGH" "env-file-in-git-history" "$f" "env file was committed in the past (deleted, but still in history)"
   done < <(git log --all --diff-filter=A --name-only --format= 2>/dev/null | grep -E "$ENV_RX" | sort -u)
+
+  # Terraform state files tracked by git now, or added at any point in history.
+  # State is plain JSON holding resolved resource attributes, including
+  # provider credentials and resource secrets, so a committed state file
+  # exposes them even when no known key pattern matches a value in it.
+  TFSTATE_RX='(^|/)[^/]*\.tfstate(\.backup)?$'
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    path_is_test "$f" && continue
+    emit "HIGH" "tfstate-in-git" "$f" "Terraform state file is tracked by git"
+  done < <(git ls-files 2>/dev/null | grep -E "$TFSTATE_RX")
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    path_is_test "$f" && continue
+    git ls-files --error-unmatch -- "$f" >/dev/null 2>&1 && continue
+    emit "HIGH" "tfstate-in-git-history" "$f" "Terraform state file was committed in the past (deleted, but still in history)"
+  done < <(git log --all --diff-filter=A --name-only --format= 2>/dev/null | grep -E "$TFSTATE_RX" | sort -u)
 
   # Ask git itself whether .env would be ignored (covers *.env, .env*, **/.env, global excludes).
   if ! git check-ignore -q --no-index -- .env 2>/dev/null; then

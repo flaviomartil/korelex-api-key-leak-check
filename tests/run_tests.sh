@@ -436,7 +436,8 @@ add "Dropbox access token"       "sl.$(rand 140)"
 add "Age secret key"             "AGE-SECRET-KEY-1$(upd 58)"
 n=0; for v in "${VALS[@]}"; do n=$((n+1)); printf 'k%d = "%s"\n' "$n" "$v"; done > "$R/src/all.py"
 KAWS=$(b64s 40); KMI=$(plain_key); KPW=$(plain_key); KAZ=$(hexs 32)
-printf 'aws_secret_access_key = "%s"\nMISTRAL_API_KEY = "%s"\ndb_password = "%s"\nAZURE_OPENAI_API_KEY = "%s"\n' "$KAWS" "$KMI" "$KPW" "$KAZ" > "$R/src/named.py"
+KTCS=$(lan 30); KTAT=$(lan 30)   # Twitch client secret and OAuth access token: 30 alphanumeric chars, no prefix
+printf 'aws_secret_access_key = "%s"\nMISTRAL_API_KEY = "%s"\ndb_password = "%s"\nAZURE_OPENAI_API_KEY = "%s"\nTWITCH_CLIENT_SECRET = "%s"\nTWITCH_OAUTH_TOKEN = "%s"\n' "$KAWS" "$KMI" "$KPW" "$KAZ" "$KTCS" "$KTAT" > "$R/src/named.py"
 printf -- '-----BEGIN PGP PRIVATE KEY BLOCK-----\n%s\n' "$(b64s 64)" > "$R/keys/team.asc"
 printf 'PuTTY-User-Key-File-3: ssh-ed25519\n' > "$R/keys/id.ppk"
 printf '.env\n' > "$R/.gitignore"; commit "$R"
@@ -447,11 +448,13 @@ expect_has "HIGH | secret-in-file | src/named.py:1 | AWS secret access key"
 expect_has "HIGH | secret-in-file | src/named.py:2 | Mistral key"
 expect_has "MEDIUM | secret-in-file | src/named.py:3 | Possible secret in db_password"
 expect_has "HIGH | secret-in-file | src/named.py:4 | Azure key"
+expect_has "HIGH | secret-in-file | src/named.py:5 | Twitch key"
+expect_has "HIGH | secret-in-file | src/named.py:6 | Twitch key"
 expect secret-in-file "keys/team.asc:1" HIGH
 expect secret-in-file "keys/id.ppk:1" HIGH
 expect_lines "secret-in-git-history | src/all.py@" ${#VALS[@]}
 expect_has "HIGH | secret-in-git-history | src/named.py@"
-for v in "${VALS[@]}" "$KAWS" "$KMI" "$KPW" "$KAZ"; do expect_masked "$v"; done
+for v in "${VALS[@]}" "$KAWS" "$KMI" "$KPW" "$KAZ" "$KTCS" "$KTAT"; do expect_masked "$v"; done
 if grep -qE '^ERROR ' <<< "$OUTPUT"; then bad "$CASE: no errors" "$OUTPUT"; else ok "$CASE: no errors"; fi
 
 # Look-alikes: the same shapes in code, tests, docs and references stay quiet.
@@ -478,6 +481,7 @@ CASE="look-alikes"; R=$(new_repo lookalikes); mkdir -p "$R/src" "$R/tests"
   echo "x11 = \"SKU$(hexs 31)\""
   echo "EAAA$(rand 72)"                                                                             # start of a base64 run, not a token
   echo "x12 = \"$(hexs 40)\""                                                                       # a git SHA, no keyword
+  echo "x13 = \"$(lan 30)\""                                                                        # a Twitch-shaped token with no secret-like name: no prefix, not reported
 } > "$R/src/near.py"
 echo "MISTRAL_API_KEY = \"$(plain_key)\"" > "$R/tests/test_cfg.py"   # unprefixed value in a test: not reported
 printf 'Set `MISTRAL_API_KEY=%s` in .env\n' "$(plain_key)" > "$R/README.md"
@@ -734,6 +738,35 @@ CASE="k8s-secret-env-ref"; R=$(new_repo k8senvref); mkdir -p "$R/cfg"
 printf 'apiVersion: v1\nkind: Secret\nstringData:\n  password: $DB_PASSWORD\n' > "$R/cfg/env.yaml"; commit "$R"
 scan "$R" --no-gitleaks
 expect_not secret-in-k8s ""
+
+# --- 22. Terraform state files committed to git ---
+# State is plain JSON with resolved secrets, so it is flagged by name alone,
+# like a committed .env file: tracked now, or present only in history.
+CASE="tfstate"; R=$(new_repo tfstate); mkdir -p "$R/infra" "$R/tests/fixtures"
+printf '{"version":4,"resources":[]}\n' > "$R/infra/terraform.tfstate"
+printf '{"version":4,"resources":[]}\n' > "$R/infra/terraform.tfstate.backup"
+printf '{"version":4,"resources":[]}\n' > "$R/infra/old.tfstate"
+printf '{"version":4,"resources":[]}\n' > "$R/tests/fixtures/sample.tfstate"
+printf '{"version":4,"resources":[]}\n' > "$R/tests/fixtures/old-sample.tfstate"
+printf '{}\n' > "$R/infra/example.tfstate.example"
+printf '# not a state file\n' > "$R/infra/main.tf"
+printf '.env\n' > "$R/.gitignore"
+commit "$R" tfstate
+git -C "$R" rm -q infra/old.tfstate tests/fixtures/old-sample.tfstate; commit "$R" remove-old
+# A local, untracked state file is normal Terraform working state: not flagged.
+printf '{"version":4,"resources":[]}\n' > "$R/infra/local.tfstate"
+scan "$R" --no-gitleaks
+expect tfstate-in-git "infra/terraform.tfstate" HIGH
+expect tfstate-in-git "infra/terraform.tfstate.backup" HIGH
+expect_count tfstate-in-git 2
+expect tfstate-in-git-history "infra/old.tfstate" HIGH
+expect_count tfstate-in-git-history 1
+expect_not tfstate-in-git-history "infra/terraform.tfstate"
+expect_not tfstate-in-git "infra/local.tfstate"
+expect_not tfstate-in-git "tests/fixtures/sample.tfstate"
+expect_not tfstate-in-git-history "tests/fixtures/old-sample.tfstate"
+expect_not tfstate-in-git "example.tfstate.example"
+expect_rc 1
 
 # --- 9. Clean repo and non-git folder ---
 CASE="clean"; R=$(new_repo clean); printf '.env\n' > "$R/.gitignore"; echo 'print("hi")' > "$R/main.py"; commit "$R"
