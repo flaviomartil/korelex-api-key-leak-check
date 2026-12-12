@@ -1111,25 +1111,71 @@ function parse_map(s,    i, c, n) {
     if (c == ":" && (i == n || substr(s, i + 1, 1) == " " || substr(s, i + 1, 1) == "\t")) { PK_KEY = substr(s, 1, i - 1); PK_VAL = substr(s, i + 1); PK_OK = 1; return }
   }
 }
-function value_is_real(v,    t, u, inner) {
+function value_is_real(v,    t, u, inner, i, c, depth, sq, dq, start, entry, is_map, is_flow) {
   t = trim(strip_comment(v))
-  if (t == "" || is_template(t)) return 0
+  if (t == "") return 0
   u = trim(unquote(t))
   if (u == "" || u == "{}" || u == "{ }" || u == "{  }" || u == "[]" || u == "null" || u == "Null" || u == "NULL" || u == "~") return 0
+  if (u ~ /^\$[A-Za-z_][A-Za-z0-9_]*$/ || u ~ /^%[A-Za-z_][A-Za-z0-9_]*%$/) return 0
   if (substr(u, 1, 1) == "<" && substr(u, length(u), 1) == ">") return 0
-  if (substr(u, 1, 1) == "{" && substr(u, length(u), 1) == "}") {
-    inner = trim(substr(u, 2, length(u) - 2))
-    if (inner == "" || is_template(inner)) return 0
-    parse_map(inner)
-    if (PK_OK) return value_is_real(PK_VAL)
-    return 1
-  }
-  if (substr(u, 1, 1) == "[" && substr(u, length(u), 1) == "]") {
-    inner = trim(substr(u, 2, length(u) - 2))
-    if (inner == "" || is_template(inner)) return 0
-    return 1
+  is_flow = (substr(u, 1, 1) == "{" && substr(u, length(u), 1) == "}" && substr(u, 1, 2) != "{{" && substr(u, 1, 2) != "{%") || (substr(u, 1, 1) == "[" && substr(u, length(u), 1) == "]")
+  if (!is_flow && is_template(t)) return 0
+  if (is_flow) {
+    is_map = (substr(u, 1, 1) == "{")
+    inner = substr(u, 2, length(u) - 2)
+    if (trim(inner) == "") return 0
+    depth = 0; sq = 0; dq = 0; start = 1
+    for (i = 1; i <= length(inner); i++) {
+      c = substr(inner, i, 1)
+      if (c == "\047" && !dq) sq = !sq
+      else if (c == "\"" && !sq) dq = !dq
+      else if (!sq && !dq) {
+        if (c == "{" || c == "[") depth++
+        else if (c == "}" || c == "]") { if (depth > 0) depth-- }
+        else if (c == "," && depth == 0) {
+          entry = substr(inner, start, i - start); start = i + 1
+          if (is_map) { parse_map(entry); if (PK_OK) { if (value_is_real(PK_VAL)) return 1 } else if (value_is_real(entry)) return 1 }
+          else if (value_is_real(entry)) return 1
+        }
+      }
+    }
+    entry = substr(inner, start)
+    if (is_map) { parse_map(entry); if (PK_OK) { if (value_is_real(PK_VAL)) return 1 } else if (value_is_real(entry)) return 1 }
+    else if (value_is_real(entry)) return 1
+    return 0
   }
   return 1
+}
+function flow_entry_top(entry,    k, v, vk) {
+  parse_map(entry)
+  if (!PK_OK) return
+  k = unquote(trim(PK_KEY)); v = PK_VAL
+  if (k == "kind") {
+    if (kind_seen) flush_doc()
+    kind_seen = 1
+    vk = unquote(trim(strip_comment(v)))
+    if (vk == "Secret") { is_secret = 1; kind_line = NR }
+    return
+  }
+  if ((k == "data" || k == "stringData") && value_is_real(v)) has_real = 1
+}
+function handle_flow_map(s,    t, inner, i, c, depth, sq, dq, start) {
+  t = trim(strip_comment(s))
+  if (length(t) < 2 || substr(t, 1, 1) != "{" || substr(t, length(t), 1) != "}") return
+  inner = substr(t, 2, length(t) - 2)
+  if (trim(inner) == "") return
+  depth = 0; sq = 0; dq = 0; start = 1
+  for (i = 1; i <= length(inner); i++) {
+    c = substr(inner, i, 1)
+    if (c == "\047" && !dq) sq = !sq
+    else if (c == "\"" && !sq) dq = !dq
+    else if (!sq && !dq) {
+      if (c == "{" || c == "[") depth++
+      else if (c == "}" || c == "]") { if (depth > 0) depth-- }
+      else if (c == "," && depth == 0) { flow_entry_top(substr(inner, start, i - start)); start = i + 1 }
+    }
+  }
+  flow_entry_top(substr(inner, start))
 }
 function flush_doc() { if (is_secret && has_real) print kind_line; is_secret = 0; kind_seen = 0; kind_line = 0; has_real = 0; in_data = 0; data_indent = -1; in_scalar = 0; scalar_indent = -1 }
 function handle(line,    ind, content, eff, eff_ind, was_dash, i, v, k) {
@@ -1160,6 +1206,7 @@ function handle(line,    ind, content, eff, eff_ind, was_dash, i, v, k) {
     }
     in_data = 0
   }
+  if ((eff_ind == 0 || was_dash) && substr(trim(strip_comment(eff)), 1, 1) == "{") { handle_flow_map(eff); return }
   parse_map(eff)
   if (!PK_OK) return
   k = unquote(trim(PK_KEY))
@@ -1183,6 +1230,7 @@ function handle(line,    ind, content, eff, eff_ind, was_dash, i, v, k) {
 BEGIN { flush_doc() }
 {
   line = strip_cr($0)
+  if (NR == 1 && substr(line, 1, 3) == "\357\273\277") line = substr(line, 4)
   sep = substr(line, 1, 3)
   if ((sep == "---" || sep == "...") && (length(line) == 3 || substr(line, 4, 1) == " " || substr(line, 4, 1) == "\t")) {
     flush_doc()
@@ -1195,7 +1243,7 @@ BEGIN { flush_doc() }
 END { flush_doc() }
 ' "$1"
 }
-K8S_SECRETS_RX='kind:[[:space:]]*["'\'']?Secret["'\'']?[[:space:]]*(#.*)?$'
+K8S_SECRETS_RX='["'\'']?kind["'\'']?[[:space:]]*:[[:space:]]*["'\'']?Secret["'\'']?([^A-Za-z0-9_-]|$)'
 if hits=$(search "$K8S_SECRETS_RX" .); then
   prime_hits "$hits"
   k8s_files=$(printf '%s\n' "$hits" | cut -d: -f1 | sed 's#^\./##' | sort -u)
