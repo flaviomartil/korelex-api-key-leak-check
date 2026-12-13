@@ -639,6 +639,153 @@ else
   echo "  skip stripe-test-key case (gitleaks not installed)"
 fi
 
+# --- 9. Kubernetes Secret manifests ---
+CASE="k8s-secret-positive"; R=$(new_repo k8ssecretpos); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: my-secret\ntype: Opaque\ndata:\n  username: cGFzc3dvcmQ=\n' > "$R/cfg/my-secret.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/my-secret.yaml:2" HIGH
+expect_masked "cGFzc3dvcmQ="
+
+CASE="k8s-secret-negative"; R=$(new_repo k8ssecretneg); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: empty-secret\ntype: Opaque\ndata: \n' > "$R/cfg/empty-secret.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-test-path"; R=$(new_repo k8ssectestpath); mkdir -p "$R/tests"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: test-secret\ntype: Opaque\nstringData:\n  username: admin\n' > "$R/tests/test-secret.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "tests/test-secret.yaml:2" LOW
+
+CASE="k8s-secret-helm-template"; R=$(new_repo k8shelm); mkdir -p "$R/templates"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\ntype: Opaque\nstringData:\n  api-key: {{ .Values.apiKey | b64enc }}\n' > "$R/templates/secret.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-markdown-doc"; R=$(new_repo k8sdoc); mkdir -p "$R/docs"
+printf '# Example\n\n```yaml\napiVersion: v1\nkind: Secret\nmetadata:\n  name: example\ndata: {}\n  password: cGFzc3dvcmQ=\n```\n' > "$R/docs/guide.md"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-empty-values"; R=$(new_repo k8sempty); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: flow\ntype: Opaque\ndata: {}\nstringData:\n' > "$R/cfg/flow-empty.yaml"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: quoted\ntype: Opaque\ndata:\n  password: ""\n' > "$R/cfg/quoted-empty.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-configmap-plus-empty"; R=$(new_repo k8smixedneg); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  config: value\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: empty\ntype: Opaque\ndata:\n' > "$R/cfg/mixed.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-configmap-plus-real"; R=$(new_repo k8smixedpos); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  config: value\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: real\ntype: Opaque\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/cfg/mixed.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/mixed.yaml:9" HIGH; expect_count secret-in-k8s 1
+
+CASE="k8s-secret-gitignored"; R=$(new_repo k8signored); mkdir -p "$R/ignored" "$R/src"
+printf 'ignored/\n' > "$R/.gitignore"; echo 'print(1)' > "$R/src/main.py"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: local\ntype: Opaque\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/ignored/secret.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "ignored/secret.yaml:2" LOW
+
+CASE="k8s-secret-store-kinds"; R=$(new_repo k8sstore); mkdir -p "$R/cfg"
+printf 'apiVersion: external-secrets.io/v1beta1\nkind: SecretStore\nmetadata:\n  name: store\ndata:\n  token: cGFzc3dvcmQ=\n' > "$R/cfg/store.yaml"
+printf 'apiVersion: external-secrets.io/v1beta1\nkind: ClusterSecretStore\nmetadata:\n  name: cluster\ndata:\n  token: cGFzc3dvcmQ=\n' > "$R/cfg/cluster-store.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-non-yaml"; R=$(new_repo k8stxt); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: notes\ntype: Opaque\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/cfg/notes.txt"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-yml-and-flow"; R=$(new_repo k8symlflow); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: yml\ntype: Opaque\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/cfg/secret.yml"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: flow\ntype: Opaque\nstringData: {password: cGFzc3dvcmQ=}\n' > "$R/cfg/flow.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/secret.yml:2" HIGH; expect secret-in-k8s "cfg/flow.yaml:2" HIGH; expect_count secret-in-k8s 2
+
+CASE="k8s-secret-two-documents"; R=$(new_repo k8stwo); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: one\ndata:\n  password: cGFzc3dvcmQ=\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: two\nstringData:\n  password: hunter2\n' > "$R/cfg/two.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/two.yaml:2" HIGH; expect secret-in-k8s "cfg/two.yaml:9" HIGH; expect_count secret-in-k8s 2
+
+CASE="k8s-secret-quoted-kind"; R=$(new_repo k8squoted); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\n"kind": Secret\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/cfg/quoted.yaml"
+printf "apiVersion: v1\n'kind' : 'Secret'\ndata:\n  password: cGFzc3dvcmQ=\n" > "$R/cfg/spaced.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/quoted.yaml:2" HIGH; expect secret-in-k8s "cfg/spaced.yaml:2" HIGH; expect_count secret-in-k8s 2
+
+CASE="k8s-secret-crlf"; R=$(new_repo k8scrlf); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\r\nkind: Secret\r\ndata:\r\n  password: cGFzc3dvcmQ=\r\n' > "$R/cfg/crlf.yaml"
+printf 'apiVersion: v1\r\nkind: Secret\r\nstringData:\r\n  api-key: {{ .Values.apiKey | b64enc }}\r\n' > "$R/cfg/crlf-helm.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/crlf.yaml:2" HIGH; expect_count secret-in-k8s 1
+
+CASE="k8s-secret-bom-and-flow-doc"; R=$(new_repo k8sbomflow); mkdir -p "$R/cfg"
+printf '\357\273\277kind: Secret\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/cfg/bom.yaml"
+printf '{kind: Secret, data: {password: cGFzc3dvcmQ=}}\n' > "$R/cfg/flow.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/bom.yaml:1" HIGH; expect secret-in-k8s "cfg/flow.yaml:1" HIGH; expect_count secret-in-k8s 2
+
+CASE="k8s-secret-flow-template-plus-real"; R=$(new_repo k8sflowtmpl); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\nstringData: {a: {{ .Values.a }}, password: cGFzc3dvcmQ=}\n' > "$R/cfg/mixed.yaml"
+printf 'apiVersion: v1\nkind: Secret\nstringData: {a: {{ .Values.a }}}\n' > "$R/cfg/template-only.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/mixed.yaml:2" HIGH; expect_count secret-in-k8s 1
+
+CASE="k8s-secret-env-ref"; R=$(new_repo k8senvref); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\nstringData:\n  password: $DB_PASSWORD\n' > "$R/cfg/env.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-empty-flow-and-anchors"; R=$(new_repo k8semptyflow); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\ndata: {\n}\n' > "$R/cfg/multiline-flow.yaml"
+printf 'apiVersion: v1\nkind: Secret\ndata:\n  {\n  }\n' > "$R/cfg/multiline-flow2.yaml"
+printf 'apiVersion: v1\nkind: Secret\ndata: {\n  password: {{ .Values.password }}\n}\n' > "$R/cfg/multiline-template.yaml"
+printf 'apiVersion: v1\nkind: Secret\ndata: &empty\n' > "$R/cfg/anchor.yaml"
+printf 'apiVersion: v1\nkind: Secret\ndata: *shared\n' > "$R/cfg/alias.yaml"
+printf 'apiVersion: v1\nkind: Secret\ndata: !!map {}\n' > "$R/cfg/tag.yaml"
+printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  annotations:\n    data: not-a-secret\n' > "$R/cfg/nested.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-multiline-flow-real"; R=$(new_repo k8sflowreal); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: Secret\ndata: {\n  password: cGFzc3dvcmQ=\n}\n' > "$R/cfg/multiline.yaml"
+printf 'apiVersion: v1\nkind: Secret\ndata:\n  password: &pw cGFzc3dvcmQ=\n' > "$R/cfg/anchor-real.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/multiline.yaml:2" HIGH; expect secret-in-k8s "cfg/anchor-real.yaml:2" HIGH; expect_count secret-in-k8s 2
+
+CASE="k8s-secret-list-items"; R=$(new_repo k8slist); mkdir -p "$R/cfg"
+printf 'apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n  data:\n    password: cGFzc3dvcmQ=\n- apiVersion: v1\n  kind: ConfigMap\n  data:\n    config: value\n' > "$R/cfg/list.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/list.yaml:5" HIGH; expect_count secret-in-k8s 1
+
+CASE="k8s-secret-list-empty-then-real"; R=$(new_repo k8slistempty); mkdir -p "$R/cfg"
+printf 'kind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n  data:\n- apiVersion: v1\n  kind: ConfigMap\n  data:\n    config: value\n- apiVersion: v1\n  kind: Secret\n  stringData:\n    password: hunter2\n' > "$R/cfg/list.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/list.yaml:11" HIGH; expect_count secret-in-k8s 1
+
+CASE="k8s-secret-placeholders"; R=$(new_repo k8splaceholders); mkdir -p "$R/cfg"
+printf 'kind: Secret\nstringData:\n  password: changeme\n' > "$R/cfg/changeme.yaml"
+printf 'kind: Secret\nstringData:\n  password: your-password-here\n' > "$R/cfg/yourhere.yaml"
+printf 'kind: Secret\nstringData:\n  password: "********"\n' > "$R/cfg/stars.yaml"
+printf 'kind: Secret\nstringData:\n  password: .Values.password\n' > "$R/cfg/dotted.yaml"
+printf 'kind: Secret\nstringData:\n  password: values.password\n' > "$R/cfg/dotted2.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect_not secret-in-k8s ""
+
+CASE="k8s-secret-weak-real"; R=$(new_repo k8sweakreal); mkdir -p "$R/cfg"
+printf 'kind: Secret\nstringData:\n  password: password123\n' > "$R/cfg/weak.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/weak.yaml:1" HIGH; expect_count secret-in-k8s 1
+
+CASE="k8s-secret-anchored-kind"; R=$(new_repo k8sanchorkind); mkdir -p "$R/cfg"
+printf 'kind: &k Secret\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/cfg/anchor.yaml"
+printf 'kind: !!str Secret\ndata:\n  password: cGFzc3dvcmQ=\n' > "$R/cfg/tagged.yaml"; commit "$R"
+scan "$R" --no-gitleaks
+expect secret-in-k8s "cfg/anchor.yaml:1" HIGH; expect secret-in-k8s "cfg/tagged.yaml:1" HIGH; expect_count secret-in-k8s 2
+
 # --- 22. Terraform state files committed to git ---
 # State is plain JSON with resolved secrets, so it is flagged by name alone,
 # like a committed .env file: tracked now, or present only in history.
