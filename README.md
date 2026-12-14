@@ -25,6 +25,7 @@ Built by [Korelex](https://korelex.ai/?utm_source=github&utm_medium=readme&utm_c
 | `logs-env` | Medium | Logging `process.env`, `os.environ`, a key variable or an env lookup of a key. A message that only names the variable (`"OPENAI_API_KEY is not set"`) is not a finding |
 | `gitignore` | Medium | `.env` / `.dev.vars` not ignored by git |
 | `key-sprawl` | Low | The same key variable used in many files |
+| `secret-in-k8s` | High / Low | A committed Kubernetes `Secret` manifest (`.yaml`/`.yml` only, each document checked separately) with a real, non-empty, non-template `data:`/`stringData:` value — base64-encoded secrets standard key scanners cannot see. Helm templates and empty values are not reported; test or gitignored paths are Low |
 
 Severity for `secret-in-file` and `secret-in-git-history`: High in source, Medium in test or example paths. Keys in gitignored local files are Low. The frontend, Docker and logging checks drop to Low in test paths and gitignored folders, except `.env` / `.dev.vars` files, whose values may still be bundled or used locally. A folder named `build/`, `out/` or `dist/` counts as website output only if it holds `.js` or `.html` files; otherwise it is scanned as ordinary files. Every line the scanner prints is masked, including quoted CI commands.
 

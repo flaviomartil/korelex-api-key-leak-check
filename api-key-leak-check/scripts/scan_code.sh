@@ -233,7 +233,7 @@ PATTERNS=(
 # The private-key marker must end its line, be followed by an escaped newline
 # (\n or \r\n: a key inside JSON), or be followed by the key itself (a PEM on
 # one line). So code that only checks for the header
-# (if "-----BEGIN PRIVATE KEY-----" in s) is not a finding.
+# (if "-----BEGIN " + "PRIVATE KEY-----" in s) is not a finding.
 p_name() { echo "${1%%|*}"; }
 p_rx()   { local r="${1#*|}"; echo "${r%|*}"; }
 p_kind() { echo "${1##*|}"; }
@@ -1225,6 +1225,259 @@ if sprawl=$(search "(^|[^A-Za-z0-9_])(ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_AP
     [ "$n" -ge 4 ] && emit "LOW" "key-sprawl" "$n files" "$v referenced in $n files — consider one key per service so a leak has a smaller blast radius"
   done
 else fail "key-sprawl" "search failed"; fi
+
+# ---------- 8. Kubernetes Secret manifests ----------
+# A kind: Secret manifest stores values base64-encoded under data: or stringData,
+# so key patterns cannot see them. Only .yaml/.yml files are considered (never
+# documentation), and each YAML document is judged on its own: a document is
+# reported only when its kind value is exactly "Secret" (so SecretStore and
+# similar kinds do not match) and it holds a real, non-empty, non-template
+# data/stringData value. Items of a kind: List are judged per item. Helm/
+# go-template values such as
+# {{ .Values.apiKey | b64enc }}, empty blocks (data:, data: {}) and values in
+# other documents sharing the file (e.g. a ConfigMap) are not findings.
+# HIGH in source, LOW in test or gitignored paths, like the other checks.
+# k8s_secret_kind_lines FILE prints the kind: line number of every qualifying
+# Secret document in FILE, one per line. Portable awk (POSIX, mawk-safe): no
+# intervals, no lookarounds; CRLF is stripped so Windows files parse too.
+k8s_secret_kind_lines() {
+  LC_ALL=C awk '
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function strip_cr(s) { if (length(s) > 0 && substr(s, length(s), 1) == "\r") s = substr(s, 1, length(s) - 1); return s }
+function indent_of(s,    i, c) { for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); if (c != " " && c != "\t") return i - 1 } return length(s) }
+function strip_comment(s,    i, c, sq, dq) {
+  sq = 0; dq = 0
+  for (i = 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (c == "\047" && !dq) sq = !sq
+    else if (c == "\"" && !sq) dq = !dq
+    else if (c == "#" && !sq && !dq && i > 1 && (substr(s, i - 1, 1) == " " || substr(s, i - 1, 1) == "\t")) return substr(s, 1, i - 1)
+  }
+  return s
+}
+function unquote(s,    a, b) {
+  if (length(s) >= 2) { a = substr(s, 1, 1); b = substr(s, length(s), 1); if ((a == "\"" && b == "\"") || (a == "\047" && b == "\047")) return substr(s, 2, length(s) - 2) }
+  return s
+}
+function plain_value(s,    t) {
+  t = trim(strip_comment(s))
+  while (substr(t, 1, 1) == "&" || substr(t, 1, 1) == "!") sub(/^[^ \t]+[ \t]*/, "", t)
+  t = trim(unquote(t))
+  while (substr(t, 1, 1) == "&" || substr(t, 1, 1) == "!") sub(/^[^ \t]+[ \t]*/, "", t)
+  return trim(unquote(t))
+}
+function is_template(s) { return (index(s, "{{") > 0 || index(s, "{%") > 0 || index(s, "<%") > 0 || index(s, "${") > 0 || index(s, "$(") > 0) }
+function is_block_scalar(s,    t, i, c) {
+  t = trim(strip_comment(s))
+  while (substr(t, 1, 1) == "&" || substr(t, 1, 1) == "!") sub(/^[^ \t]+[ \t]*/, "", t)
+  if (t == "") return 0
+  c = substr(t, 1, 1); if (c != "|" && c != ">") return 0
+  if (length(t) > 3) return 0
+  for (i = 2; i <= length(t); i++) { c = substr(t, i, 1); if (c != "+" && c != "-" && (c < "0" || c > "9")) return 0 }
+  return 1
+}
+function parse_map(s,    i, c, n) {
+  PK_OK = 0; PK_KEY = ""; PK_VAL = ""
+  n = length(s)
+  for (i = 1; i <= n; i++) {
+    c = substr(s, i, 1)
+    if (c == "#" && i > 1 && (substr(s, i - 1, 1) == " " || substr(s, i - 1, 1) == "\t")) return
+    if (c == ":" && (i == n || substr(s, i + 1, 1) == " " || substr(s, i + 1, 1) == "\t")) { PK_KEY = substr(s, 1, i - 1); PK_VAL = substr(s, i + 1); PK_OK = 1; return }
+  }
+}
+function value_is_real(v,    t, u, low, inner, i, c, depth, sq, dq, start, entry, is_map, is_flow) {
+  t = trim(strip_comment(v))
+  if (t == "") return 0
+  # Anchors and tags (&name, !!map) are not the value; an alias (*name) is a
+  # reference we cannot resolve, so it is not reported as a secret.
+  while (substr(t, 1, 1) == "&" || substr(t, 1, 1) == "!") sub(/^[^ \t]+[ \t]*/, "", t)
+  if (substr(t, 1, 1) == "*") return 0
+  u = trim(unquote(t))
+  # A bare bracket is the start or end of a multi-line flow collection, whose
+  # entries are judged on their own lines; it is never a value itself.
+  if (u == "" || u == "{}" || u == "{ }" || u == "{  }" || u == "[]" || u == "{" || u == "[" || u == "}" || u == "]" || u == "null" || u == "Null" || u == "NULL" || u == "~") return 0
+  if (u ~ /^\$[A-Za-z_][A-Za-z0-9_]*$/ || u ~ /^%[A-Za-z_][A-Za-z0-9_]*%$/) return 0
+  if (substr(u, 1, 1) == "<" && substr(u, length(u), 1) == ">") return 0
+  low = tolower(u)
+  # Obvious placeholders, repeated-character fillers and dotted references
+  # (.Values.x, env.X) are not values either.
+  if (low ~ /(^|[-_])(changeme|change[-_]me|placeholder|example|sample|dummy|fake|redacted|replace[-_]me|test)([-_]|$)/) return 0
+  if (low ~ /^(insert|enter|replace)[-_]/) return 0
+  if ((low ~ /^your[-_]/) && (low ~ /[-_]here$/)) return 0
+  if (low ~ /^x+$/ || low ~ /^\*+$/ || low ~ /^\.+$/ ) return 0
+  if (u ~ /^\.[A-Za-z_]/) return 0
+  if (low ~ /^(values|value|env|settings|config|secrets?)\./) return 0
+  is_flow = (substr(u, 1, 1) == "{" && substr(u, length(u), 1) == "}" && substr(u, 1, 2) != "{{" && substr(u, 1, 2) != "{%") || (substr(u, 1, 1) == "[" && substr(u, length(u), 1) == "]")
+  if (!is_flow && is_template(t)) return 0
+  if (is_flow) {
+    is_map = (substr(u, 1, 1) == "{")
+    inner = substr(u, 2, length(u) - 2)
+    if (trim(inner) == "") return 0
+    depth = 0; sq = 0; dq = 0; start = 1
+    for (i = 1; i <= length(inner); i++) {
+      c = substr(inner, i, 1)
+      if (c == "\047" && !dq) sq = !sq
+      else if (c == "\"" && !sq) dq = !dq
+      else if (!sq && !dq) {
+        if (c == "{" || c == "[") depth++
+        else if (c == "}" || c == "]") { if (depth > 0) depth-- }
+        else if (c == "," && depth == 0) {
+          entry = substr(inner, start, i - start); start = i + 1
+          if (is_map) { parse_map(entry); if (PK_OK) { if (value_is_real(PK_VAL)) return 1 } else if (value_is_real(entry)) return 1 }
+          else if (value_is_real(entry)) return 1
+        }
+      }
+    }
+    entry = substr(inner, start)
+    if (is_map) { parse_map(entry); if (PK_OK) { if (value_is_real(PK_VAL)) return 1 } else if (value_is_real(entry)) return 1 }
+    else if (value_is_real(entry)) return 1
+    return 0
+  }
+  return 1
+}
+function flow_entry_top(entry,    k, v, vk) {
+  parse_map(entry)
+  if (!PK_OK) return
+  k = unquote(trim(PK_KEY)); v = PK_VAL
+  if (k == "kind") {
+    if (kind_seen && !flow_data_seen) flush_doc()
+    kind_seen = 1
+    vk = plain_value(v)
+    if (vk == "Secret") { is_secret = 1; kind_line = NR } else is_secret = 0
+    return
+  }
+  if ((k == "data" || k == "stringData") && value_is_real(v)) { has_real = 1; flow_data_seen = 1 }
+}
+function handle_flow_map(s,    t, inner, i, c, depth, sq, dq, start) {
+  t = trim(strip_comment(s))
+  if (length(t) < 2 || substr(t, 1, 1) != "{" || substr(t, length(t), 1) != "}") return
+  inner = substr(t, 2, length(t) - 2)
+  if (trim(inner) == "") return
+  flow_data_seen = 0
+  depth = 0; sq = 0; dq = 0; start = 1
+  for (i = 1; i <= length(inner); i++) {
+    c = substr(inner, i, 1)
+    if (c == "\047" && !dq) sq = !sq
+    else if (c == "\"" && !sq) dq = !dq
+    else if (!sq && !dq) {
+      if (c == "{" || c == "[") depth++
+      else if (c == "}" || c == "]") { if (depth > 0) depth-- }
+      else if (c == "," && depth == 0) { flow_entry_top(substr(inner, start, i - start)); start = i + 1 }
+    }
+  }
+  flow_entry_top(substr(inner, start))
+}
+function flush_doc() { if (is_secret && has_real) print kind_line; is_secret = 0; kind_seen = 0; kind_line = 0; kind_ind = -1; has_real = 0; in_data = 0; data_indent = -1; in_scalar = 0; scalar_indent = -1; item_ind = -1; item_dash_ind = -1; item_kind_seen = 0; flow_data_seen = 0 }
+function handle(line,    ind, content, eff, eff_ind, was_dash, i, v, k) {
+  ind = indent_of(line)
+  if (ind >= length(line)) return
+  if (in_scalar) {
+    if (ind > scalar_indent) { if (value_is_real(substr(line, ind + 1))) has_real = 1; return }
+    in_scalar = 0
+  }
+  content = substr(line, ind + 1)
+  if (substr(content, 1, 1) == "#") return
+  if (substr(content, 1, 2) == "{{" || substr(content, 1, 2) == "{%") return
+  eff = content; eff_ind = ind; was_dash = 0
+  if (substr(eff, 1, 1) == "-" && (length(eff) == 1 || substr(eff, 2, 1) == " " || substr(eff, 2, 1) == "\t")) {
+    was_dash = 1; i = 2; while (i <= length(eff) && (substr(eff, i, 1) == " " || substr(eff, i, 1) == "\t")) i++
+    eff_ind = ind + i - 1; eff = substr(eff, i)
+    if (eff == "") return
+  }
+  if (in_data) {
+    if (eff_ind > data_indent) {
+      parse_map(eff)
+      if (PK_OK) {
+        v = PK_VAL
+        if (is_block_scalar(v)) { in_scalar = 1; scalar_indent = eff_ind }
+        else if (value_is_real(v)) has_real = 1
+      } else if (value_is_real(eff)) has_real = 1
+      return
+    }
+    in_data = 0
+  }
+  # Track the current list item: sibling keys align with item_ind, so a kind:
+  # or data: after a "- apiVersion:" line still belonging to that item (as in
+  # a kind: List manifest) is top-level for the item. A dash at the same
+  # indent as the previous item starts a new item and closes the old one.
+  if (was_dash) {
+    if (item_dash_ind == ind && (item_kind_seen || has_real)) flush_doc()
+    else if (item_dash_ind != ind) item_kind_seen = 0
+    item_ind = eff_ind; item_dash_ind = ind
+  } else if (eff_ind == 0) { item_ind = -1; item_dash_ind = -1; item_kind_seen = 0 }
+  if ((eff_ind == 0 || was_dash || eff_ind == item_ind) && substr(trim(strip_comment(eff)), 1, 1) == "{") { handle_flow_map(eff); return }
+  parse_map(eff)
+  if (!PK_OK) return
+  k = unquote(trim(PK_KEY))
+  if (k == "kind") {
+    if (eff_ind == 0 || was_dash) {
+      if (kind_seen) flush_doc()
+      kind_seen = 1; is_secret = 0; item_kind_seen = (was_dash ? 1 : 0)
+      v = plain_value(PK_VAL)
+      if (v == "Secret") { is_secret = 1; kind_line = NR; kind_ind = eff_ind }
+    } else if (eff_ind == item_ind) {
+      # Sibling kind: in the current list item. The dash that started the
+      # item already closed the previous item, so keep any data: seen
+      # earlier in this item (data: before kind:).
+      kind_seen = 1; is_secret = 0; item_kind_seen = 1
+      v = plain_value(PK_VAL)
+      if (v == "Secret") { is_secret = 1; kind_line = NR; kind_ind = eff_ind }
+    }
+    return
+  }
+  if (k == "data" || k == "stringData") {
+    # data: is a top-level field of the Secret document (or list item): not a
+    # nested key such as metadata.annotations.data.
+    if (is_secret) { if (kind_ind >= 0 && eff_ind != kind_ind) return }
+    else if (eff_ind != 0 && eff_ind != item_ind) return
+    in_data = 1; data_indent = eff_ind
+    v = PK_VAL
+    if (is_block_scalar(v)) { in_scalar = 1; scalar_indent = eff_ind }
+    else if (value_is_real(v)) has_real = 1
+    return
+  }
+}
+BEGIN { flush_doc() }
+{
+  line = strip_cr($0)
+  if (NR == 1 && substr(line, 1, 3) == "\357\273\277") line = substr(line, 4)
+  sep = substr(line, 1, 3)
+  if ((sep == "---" || sep == "...") && (length(line) == 3 || substr(line, 4, 1) == " " || substr(line, 4, 1) == "\t")) {
+    flush_doc()
+    rest = trim(substr(line, 4))
+    if (rest != "") handle(rest)
+    next
+  }
+  handle(line)
+}
+END { flush_doc() }
+' "$1"
+}
+K8S_SECRETS_RX='["'\'']?kind["'\'']?[[:space:]]*:[[:space:]]*([&!][^[:space:]]+[[:space:]]+)?["'\'']?Secret["'\'']?([^A-Za-z0-9_-]|$)'
+if hits=$(search "$K8S_SECRETS_RX" .); then
+  prime_hits "$hits"
+  k8s_files=$(printf '%s\n' "$hits" | cut -d: -f1 | sed 's#^\./##' | sort -u)
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    file="${file#./}"
+    # Only YAML manifests; documentation (.md/.txt/...) is never a manifest.
+    k8s_lower=$(printf '%s' "$file" | tr 'A-Z' 'a-z')
+    case "$k8s_lower" in *.yaml|*.yml) ;; *) continue;; esac
+    is_doc "$file" && continue
+    [ -f "$file" ] || continue
+    if ! k8s_lines=$(k8s_secret_kind_lines "$file" 2>/dev/null); then
+      fail "secret-in-k8s" "could not parse $file as YAML documents"; continue
+    fi
+    [ -n "$k8s_lines" ] || continue
+    if is_ignored "$file"; then sev="LOW"; note=" ($IGNORED_NOTE)"
+    elif path_is_test "$file"; then sev="LOW"; note=" (test/example path; confirm it is fake)"
+    else sev="HIGH"; note=""; fi
+    while IFS= read -r k8s_line; do
+      [ -n "$k8s_line" ] || continue
+      emit "$sev" "secret-in-k8s" "$file:$k8s_line" "Kubernetes Secret manifest with non-empty data: or stringData:$note"
+    done <<< "$k8s_lines"
+  done <<< "$k8s_files"
+else fail "secret-in-k8s" "search failed"; fi
 
 # ---------- Output ----------
 # By severity, then by text, so the same repo always gives the same output.
